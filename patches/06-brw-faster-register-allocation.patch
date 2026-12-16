@@ -1,0 +1,1360 @@
+Generated-by: LLM
+
+diff --git a/src/intel/compiler/brw/brw_analysis_liveness.cpp b/src/intel/compiler/brw/brw_analysis_liveness.cpp
+index 5a99207..43eb498 100644
+--- a/src/intel/compiler/brw/brw_analysis_liveness.cpp
++++ b/src/intel/compiler/brw/brw_analysis_liveness.cpp
+@@ -112,6 +112,53 @@ brw_live_variables::setup_def_use()
+    }
+ }
+ 
++#if defined(__GNUC__) && !defined(__clang__)
++#define BITSET_LOOP __attribute__((optimize("O3"), noinline))
++#else
++#define BITSET_LOOP
++#endif
++
++BITSET_LOOP static bool
++propagate_defs(BITSET_WORD *child_defin, BITSET_WORD *child_defout,
++               const BITSET_WORD *defout, int words)
++{
++   BITSET_WORD changed = 0;
++
++   for (int i = 0; i < words; i++) {
++      const BITSET_WORD new_def = defout[i] & ~child_defin[i];
++      child_defin[i] |= new_def;
++      child_defout[i] |= new_def;
++      changed |= new_def;
++   }
++
++   return changed != 0;
++}
++
++BITSET_LOOP static void
++propagate_liveout(BITSET_WORD *liveout, const BITSET_WORD *child_livein,
++                  const BITSET_WORD *defout, int words)
++{
++   for (int i = 0; i < words; i++)
++      liveout[i] |= child_livein[i] & defout[i];
++}
++
++BITSET_LOOP static bool
++propagate_livein(BITSET_WORD *livein, const BITSET_WORD *liveout,
++                 const BITSET_WORD *use, const BITSET_WORD *def,
++                 const BITSET_WORD *defin, int words)
++{
++   BITSET_WORD changed = 0;
++
++   for (int i = 0; i < words; i++) {
++      const BITSET_WORD new_livein =
++         (use[i] | (liveout[i] & ~def[i])) & defin[i] & ~livein[i];
++      livein[i] |= new_livein;
++      changed |= new_livein;
++   }
++
++   return changed != 0;
++}
++
+ /**
+  * The algorithm incrementally sets bits in liveout and livein,
+  * propagating it through control flow.  It will eventually terminate
+@@ -121,7 +168,11 @@ brw_live_variables::setup_def_use()
+ void
+ brw_live_variables::compute_live_variables()
+ {
+-   bool cont = true;
++   bool *pending = rzalloc_array(mem_ctx, bool, cfg->num_blocks);
++   bool cont;
++
++   for (int i = 0; i < cfg->num_blocks; i++)
++      pending[i] = true;
+ 
+    /* Propagate defin and defout down the CFG to calculate the union of live
+     * variables potentially defined along any possible control flow path.
+@@ -130,64 +181,69 @@ brw_live_variables::compute_live_variables()
+       cont = false;
+ 
+       foreach_block (block, cfg) {
++         if (!pending[block->num])
++            continue;
++
++         pending[block->num] = false;
++
+          const struct block_data *bd = &block_data[block->num];
+ 
+          brw_foreach_list_typed(bblock_link, child_link, link, &block->children) {
+             struct block_data *child_bd = &block_data[child_link->block->num];
+ 
+-            for (int i = 0; i < bitset_words; i++) {
+-               const BITSET_WORD new_def = bd->defout[i] & ~child_bd->defin[i];
+-               child_bd->defin[i] |= new_def;
+-               child_bd->defout[i] |= new_def;
+-               cont |= new_def;
++            if (propagate_defs(child_bd->defin, child_bd->defout, bd->defout,
++                               bitset_words)) {
++               pending[child_link->block->num] = true;
++               cont = true;
+             }
+          }
+       }
+    } while (cont);
+ 
++   for (int i = 0; i < cfg->num_blocks; i++)
++      pending[i] = true;
++
+    do {
+       cont = false;
+ 
+       foreach_block_reverse (block, cfg) {
++         if (!pending[block->num])
++            continue;
++
++         pending[block->num] = false;
++
+          struct block_data *bd = &block_data[block->num];
+ 
+          /* Update liveout */
+          brw_foreach_list_typed(bblock_link, child_link, link, &block->children) {
+             struct block_data *child_bd = &block_data[child_link->block->num];
+ 
+-            for (int i = 0; i < bitset_words; i++) {
+-               BITSET_WORD new_liveout = (child_bd->livein[i] &
+-                                          ~bd->liveout[i]);
+-               new_liveout &= bd->defout[i]; /* Screen off uses with no reaching def */
+-               if (new_liveout)
+-                  bd->liveout[i] |= new_liveout;
+-            }
+-            BITSET_WORD new_liveout = (child_bd->flag_livein[0] &
+-                                       ~bd->flag_liveout[0]);
+-            if (new_liveout)
+-               bd->flag_liveout[0] |= new_liveout;
++            propagate_liveout(bd->liveout, child_bd->livein, bd->defout,
++                              bitset_words);
++            bd->flag_liveout[0] |= child_bd->flag_livein[0];
+          }
+ 
+          /* Update livein */
+-         for (int i = 0; i < bitset_words; i++) {
+-            BITSET_WORD new_livein = (bd->use[i] |
+-                                      (bd->liveout[i] &
+-                                       ~bd->def[i]));
+-            new_livein &= bd->defin[i]; /* Screen off uses with no reaching def */
+-            if (new_livein & ~bd->livein[i]) {
+-               bd->livein[i] |= new_livein;
+-               cont = true;
+-            }
+-         }
+-         BITSET_WORD new_livein = (bd->flag_use[0] |
+-                                   (bd->flag_liveout[0] &
+-                                    ~bd->flag_def[0]));
++         bool changed = propagate_livein(bd->livein, bd->liveout, bd->use,
++                                         bd->def, bd->defin, bitset_words);
++
++         const BITSET_WORD new_livein = bd->flag_use[0] |
++                                        (bd->flag_liveout[0] &
++                                         ~bd->flag_def[0]);
+          if (new_livein & ~bd->flag_livein[0]) {
+             bd->flag_livein[0] |= new_livein;
++            changed = true;
++         }
++
++         if (changed) {
++            brw_foreach_list_typed(bblock_link, parent_link, link, &block->parents)
++               pending[parent_link->block->num] = true;
+             cont = true;
+          }
+       }
+    } while (cont);
++
++   ralloc_free(pending);
+ }
+ 
+ /**
+diff --git a/src/intel/compiler/brw/brw_reg_allocate.cpp b/src/intel/compiler/brw/brw_reg_allocate.cpp
+index 1f527f3..43cd87c 100644
+--- a/src/intel/compiler/brw/brw_reg_allocate.cpp
++++ b/src/intel/compiler/brw/brw_reg_allocate.cpp
+@@ -287,8 +287,6 @@ public:
+       last_vgrf_node = 0;
+       first_spill_node = 0;
+ 
+-      spill_vgrf_ip = NULL;
+-      spill_vgrf_ip_alloc = 0;
+       spill_node_count = 0;
+       vgrf_range = live.vgrf_range;
+       spill_vgrf_range = NULL;
+@@ -373,8 +371,12 @@ public:
+    }
+ 
+ private:
+-   void setup_live_interference(unsigned node, brw_range ip_range);
++   void setup_payload_interference(unsigned node, brw_range ip_range);
++   void setup_vgrf_live_interference();
++   void setup_spill_live_interference(unsigned node, int ip);
+    void setup_inst_interference(const brw_inst *inst);
++   bool exceeds_register_file() const;
++   void build_spill_lookup();
+ 
+    bool build_interference_graph(bool allow_spilling);
+ 
+@@ -436,8 +438,6 @@ private:
+    int last_vgrf_node;
+    int first_spill_node;
+ 
+-   int *spill_vgrf_ip;
+-   int spill_vgrf_ip_alloc;
+    int spill_node_count;
+    const brw_range *vgrf_range;
+    brw_range *spill_vgrf_range;
+@@ -453,6 +453,21 @@ private:
+    unsigned spill_scratch_base;
+    std::vector<spill_scratch_assignment> spill_scratch;
+ 
++   struct vgrf_use {
++      brw_inst *inst;
++      bblock_t *block;
++      int ip;
++   };
++
++   static constexpr int live_bucket_size = 64;
++
++   std::vector<unsigned> vgrf_use_start;
++   std::vector<vgrf_use> vgrf_uses;
++   std::vector<unsigned> live_bucket_start;
++   std::vector<unsigned> live_bucket_vgrfs;
++   std::vector<int> spill_node_at_ip;
++   std::vector<int> next_spill_node_at_ip;
++
+    unsigned next_regs[ARRAY_SIZE(xe3_grf_region_offsets) - 1];
+ };
+ 
+@@ -489,7 +504,7 @@ namespace {
+ }
+ 
+ void
+-brw_reg_alloc::setup_live_interference(unsigned node, brw_range ip_range)
++brw_reg_alloc::setup_payload_interference(unsigned node, brw_range ip_range)
+ {
+    /* Mark any virtual grf that is live between the start of the program and
+     * the last use of a payload node interfering with that payload node.
+@@ -503,27 +518,189 @@ brw_reg_alloc::setup_live_interference(unsigned node, brw_range ip_range)
+        * calculate_live_intervals().
+        */
+       if (ip_range.start <= payload_last_use_ip[i])
+-         ra_add_node_interference(g, node, first_payload_node + i);
++         ra_add_new_node_interference(g, node, first_payload_node + i);
+    }
++}
++
++void
++brw_reg_alloc::setup_vgrf_live_interference()
++{
++   struct active_vgrf {
++      brw_range range;
++      unsigned vgrf;
++   };
++
++   const unsigned count = fs->alloc.count;
++   std::vector<active_vgrf> sorted(count);
++   std::vector<active_vgrf> active;
++   std::vector<unsigned> degree(count, payload_node_count);
++
++   for (unsigned i = 0; i < count; i++)
++      sorted[i] = { clip_end(live.vgrf_range[i], 1), i };
++
++   std::sort(sorted.begin(), sorted.end(),
++             [](const active_vgrf &a, const active_vgrf &b) {
++                return std::tie(a.range.start, a.vgrf) <
++                       std::tie(b.range.start, b.vgrf);
++             });
+ 
++   for (unsigned pass = 0; pass < 2; pass++) {
++      active.clear();
++
++      for (const active_vgrf &v : sorted) {
++         size_t kept = 0;
++
++         for (size_t i = 0; i < active.size(); i++) {
++            const active_vgrf a = active[i];
++
++            if (a.range.end <= v.range.start)
++               continue;
++
++            active[kept++] = a;
++
++            if (!overlaps(a.range, v.range))
++               continue;
++
++            if (pass == 0) {
++               degree[a.vgrf]++;
++               degree[v.vgrf]++;
++            } else {
++               ra_add_new_node_interference(g, first_vgrf_node + a.vgrf,
++                                            first_vgrf_node + v.vgrf);
++            }
++         }
++
++         active.resize(kept);
++         active.push_back(v);
++      }
++
++      if (pass == 0) {
++         for (unsigned i = 0; i < count; i++)
++            ra_reserve_node_interference(g, first_vgrf_node + i, degree[i]);
++      }
++   }
++}
++
++bool
++brw_reg_alloc::exceeds_register_file() const
++{
++   const int reg_count =
++      (devinfo->ver >= 30 ? XE3_MAX_GRF : BRW_MAX_GRF) / reg_unit(devinfo);
++   std::vector<int> change(live_instr_count + 2, 0);
++
++   for (unsigned i = 0; i < fs->alloc.count; i++) {
++      const brw_range range = clip_end(live.vgrf_range[i], 1);
++
++      if (range.is_empty())
++         continue;
++
++      const int size = DIV_ROUND_UP(fs->alloc.sizes[i], reg_unit(devinfo));
++      change[range.start] += size;
++      change[range.end] -= size;
++   }
++
++   int pressure = 0;
++   for (int c : change) {
++      pressure += c;
++      if (pressure > reg_count)
++         return true;
++   }
++
++   return false;
++}
++
++void
++brw_reg_alloc::build_spill_lookup()
++{
++   const unsigned vgrf_count = live.num_vgrfs;
++
++   auto for_each_vgrf = [&](const brw_inst *inst, auto &&visit) {
++      if (inst->dst.file == VGRF && inst->dst.nr < vgrf_count)
++         visit(inst->dst.nr);
++
++      for (unsigned i = 0; i < inst->sources; i++) {
++         if (inst->src[i].file != VGRF || inst->src[i].nr >= vgrf_count)
++            continue;
++
++         bool seen = inst->dst.file == VGRF &&
++                     inst->dst.nr == inst->src[i].nr;
++         for (unsigned j = 0; j < i && !seen; j++)
++            seen = inst->src[j].file == VGRF &&
++                   inst->src[j].nr == inst->src[i].nr;
++
++         if (!seen)
++            visit(inst->src[i].nr);
++      }
++   };
++
++   vgrf_use_start.assign(vgrf_count + 1, 0);
++   foreach_block_and_inst(block, brw_inst, inst, fs->cfg)
++      for_each_vgrf(inst, [&](unsigned nr) { vgrf_use_start[nr + 1]++; });
++
++   for (unsigned i = 0; i < vgrf_count; i++)
++      vgrf_use_start[i + 1] += vgrf_use_start[i];
++
++   std::vector<unsigned> next(vgrf_use_start.begin(), vgrf_use_start.end() - 1);
++   vgrf_uses.resize(vgrf_use_start[vgrf_count]);
++
++   int ip = 0;
++   foreach_block_and_inst(block, brw_inst, inst, fs->cfg) {
++      for_each_vgrf(inst, [&](unsigned nr) {
++         vgrf_uses[next[nr]++] = { inst, block, ip };
++      });
++      ip++;
++   }
++   assert(ip == live_instr_count);
++
++   const unsigned bucket_count = live_instr_count / live_bucket_size + 1;
++   live_bucket_start.assign(bucket_count + 1, 0);
++
++   for (unsigned i = 0; i < vgrf_count; i++) {
++      const brw_range range = live.vgrf_range[i];
++
++      if (range.is_empty())
++         continue;
++
++      for (int b = range.start / live_bucket_size;
++           b <= range.last() / live_bucket_size; b++)
++         live_bucket_start[b + 1]++;
++   }
++
++   for (unsigned b = 0; b < bucket_count; b++)
++      live_bucket_start[b + 1] += live_bucket_start[b];
++
++   next.assign(live_bucket_start.begin(), live_bucket_start.end() - 1);
++   live_bucket_vgrfs.resize(live_bucket_start[bucket_count]);
++
++   for (unsigned i = 0; i < vgrf_count; i++) {
++      const brw_range range = live.vgrf_range[i];
++
++      if (range.is_empty())
++         continue;
++
++      for (int b = range.start / live_bucket_size;
++           b <= range.last() / live_bucket_size; b++)
++         live_bucket_vgrfs[next[b]++] = i;
++   }
++
++   spill_node_at_ip.assign(live_instr_count + 1, -1);
++}
++
++void
++brw_reg_alloc::setup_spill_live_interference(unsigned node, int ip)
++{
++   const brw_range ip_range { ip - 1, ip + 2 };
+    const brw_range clipped_ip_range = clip_end(ip_range, 1);
++   const unsigned bucket = ip / live_bucket_size;
+ 
+-   const brw_range *ranges = vgrf_range;
++   setup_payload_interference(node, ip_range);
+ 
+-   /* Add interference with every vgrf whose live range intersects this
+-    * node's.  We only need to look at nodes below this one as the reflexivity
+-    * of interference will take care of the rest.
+-    */
+-   for (unsigned n2 = first_vgrf_node;
+-        n2 <= (unsigned)last_vgrf_node && n2 < node; n2++) {
+-      unsigned vgrf = n2 - first_vgrf_node;
++   for (unsigned i = live_bucket_start[bucket];
++        i < live_bucket_start[bucket + 1]; i++) {
++      const unsigned vgrf = live_bucket_vgrfs[i];
+ 
+-      /* Clip the ranges so the end of a live range can overlap with
+-       * the start of another live range.  See details in vgrfs_interfere().
+-       */
+-      if (overlaps(clip_end(ranges[vgrf], 1),
+-                   clipped_ip_range))
+-         ra_add_node_interference(g, node, n2);
++      if (overlaps(clip_end(vgrf_range[vgrf], 1), clipped_ip_range))
++         ra_add_new_node_interference(g, node, first_vgrf_node + vgrf);
+    }
+ }
+ 
+@@ -851,6 +1028,9 @@ brw_reg_alloc::build_interference_graph(bool allow_spilling)
+    fs->calculate_payload_ranges(allow_spilling, payload_node_count,
+                                 payload_last_use_ip);
+ 
++   if (!allow_spilling && exceeds_register_file())
++      return false;
++
+    assert(g == NULL);
+    brw_reg_set const *reg_set = debug_limit_registers ?
+                                 &compiler->reg_set_debug :
+@@ -884,8 +1064,9 @@ brw_reg_alloc::build_interference_graph(bool allow_spilling)
+    }
+ 
+    /* Add interference based on the live range of the register */
++   setup_vgrf_live_interference();
+    for (unsigned i = 0; i < fs->alloc.count; i++)
+-      setup_live_interference(first_vgrf_node + i, live.vgrf_range[i]);
++      setup_payload_interference(first_vgrf_node + i, live.vgrf_range[i]);
+ 
+    /* Add interference based on the instructions in which a register is used.
+     */
+@@ -1264,27 +1445,17 @@ brw_reg_alloc::alloc_spill_reg(unsigned size, int ip)
+    assert(n == first_vgrf_node + vgrf);
+    assert(n == first_spill_node + spill_node_count);
+ 
+-   brw_range spill_reg_range{ ip - 1, ip + 2 };
+-   setup_live_interference(n, spill_reg_range);
++   setup_spill_live_interference(n, ip);
+ 
+    /* Add interference between this spill node and any other spill nodes for
+     * the same instruction.
+     */
+-   for (int s = 0; s < spill_node_count; s++) {
+-      if (spill_vgrf_ip[s] == ip)
+-         ra_add_node_interference(g, n, first_spill_node + s);
+-   }
++   for (int s = spill_node_at_ip[ip]; s >= 0; s = next_spill_node_at_ip[s])
++      ra_add_new_node_interference(g, n, first_spill_node + s);
+ 
+    /* Add this spill node to the list for next time */
+-   if (spill_node_count >= spill_vgrf_ip_alloc) {
+-      if (spill_vgrf_ip_alloc == 0)
+-         spill_vgrf_ip_alloc = 16;
+-      else
+-         spill_vgrf_ip_alloc *= 2;
+-      spill_vgrf_ip = reralloc(mem_ctx, spill_vgrf_ip, int,
+-                               spill_vgrf_ip_alloc);
+-   }
+-   spill_vgrf_ip[spill_node_count++] = ip;
++   next_spill_node_at_ip.push_back(spill_node_at_ip[ip]);
++   spill_node_at_ip[ip] = spill_node_count++;
+ 
+    return brw_vgrf(vgrf, BRW_TYPE_F);
+ }
+@@ -1387,6 +1558,7 @@ brw_reg_alloc::spill_reg(unsigned spill_reg)
+       memcpy(spill_vgrf_range, live.vgrf_range,
+              live.num_vgrfs * sizeof(brw_range));
+       vgrf_range = spill_vgrf_range;
++      build_spill_lookup();
+    }
+    spill_vgrf_range[spill_reg] = { 0, 0 };
+    ra_set_node_spill_cost(g, first_vgrf_node + spill_reg, 0);
+@@ -1409,20 +1581,11 @@ brw_reg_alloc::spill_reg(unsigned spill_reg)
+     * virtual grf of the same size.  For most instructions, though, we
+     * could just spill/unspill the GRF being accessed.
+     */
+-   int ip = 0;
+-   foreach_block_and_inst (block, brw_inst, inst, fs->cfg) {
+-      /* Instructions that don't access the spilled VGRF need no fills or
+-       * spills.
+-       */
+-      bool uses_reg = inst->dst.file == VGRF && inst->dst.nr == spill_reg;
+-      for (unsigned i = 0; i < inst->sources && !uses_reg; i++)
+-         uses_reg = inst->src[i].file == VGRF && inst->src[i].nr == spill_reg;
+-
+-      if (!uses_reg) {
+-         if (!_mesa_set_search(spill_insts, inst))
+-            ip++;
+-         continue;
+-      }
++   for (unsigned use = vgrf_use_start[spill_reg];
++        use < vgrf_use_start[spill_reg + 1]; use++) {
++      brw_inst *inst = vgrf_uses[use].inst;
++      bblock_t *block = vgrf_uses[use].block;
++      const int ip = vgrf_uses[use].ip;
+ 
+       const brw_builder ibld = brw_builder(inst);
+       brw_exec_node *before = inst->prev;
+@@ -1566,18 +1729,7 @@ brw_reg_alloc::spill_reg(unsigned spill_reg)
+       for (brw_inst *inst = (brw_inst *)before->next;
+            inst != after; inst = (brw_inst *)inst->next)
+          setup_inst_interference(inst);
+-
+-      /* We don't advance the ip for scratch read/write instructions
+-       * because we consider them to have the same ip as instruction we're
+-       * spilling around for the purposes of interference.  Also, we're
+-       * inserting spill instructions without re-running liveness analysis
+-       * and we don't want to mess up our IPs.
+-       */
+-      if (!_mesa_set_search(spill_insts, inst))
+-         ip++;
+    }
+-
+-   assert(ip == live_instr_count);
+ }
+ 
+ bool
+diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
+index 229e33c..62b6553 100644
+--- a/src/util/register_allocate.c
++++ b/src/util/register_allocate.c
+@@ -501,6 +501,11 @@ ra_set_deserialize(void *mem_ctx, struct blob_reader *blob)
+    return regs;
+ }
+ 
++#define RA_MAX_MATRIX_NODES 8192
++#define RA_IGNORED_Q_TOTAL 0x40000000u
++#define RA_EMPTY_WORD_Q_TOTAL 0x20000000u
++#define RA_MIN_BLOCK_WORDS 64
++
+ static uint64_t
+ ra_get_num_adjacency_bits(uint64_t n)
+ {
+@@ -537,6 +542,58 @@ ra_clear_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+    BITSET_CLEAR(g->adjacency, index);
+ }
+ 
++static bool
++ra_nodes_are_adjacent(struct ra_graph *g, unsigned n1, unsigned n2)
++{
++   if (g->adjacency)
++      return ra_test_adjacency_bit(g, n1, n2);
++
++   const struct ra_list *adj = &g->nodes[n1].adjacency;
++   unsigned other = n2;
++   if (g->nodes[n2].adjacency.size < adj->size) {
++      adj = &g->nodes[n2].adjacency;
++      other = n1;
++   }
++
++   for (unsigned i = 0; i < adj->size; i++) {
++      if (adj->elems[i] == other)
++         return true;
++   }
++
++   return false;
++}
++
++static void
++ra_purge_dead_entries(struct ra_graph *g)
++{
++   for (unsigned n = 0; n < g->count; n++) {
++      struct ra_list *adj = &g->nodes[n].adjacency;
++      unsigned size = 0;
++
++      for (unsigned i = 0; i < adj->size; i++) {
++         const unsigned n2 = adj->elems[i];
++         adj->elems[size] = n2;
++         size += !BITSET_TEST(g->dead, n2);
++      }
++
++      g->num_entries -= adj->size - size;
++      adj->size = size;
++   }
++
++   g->num_dead_entries = 0;
++}
++
++static void
++ra_revive_node(struct ra_graph *g, unsigned int n)
++{
++   if (!BITSET_TEST(g->dead, n))
++      return;
++
++   ra_purge_dead_entries(g);
++   BITSET_CLEAR(g->dead, n);
++   g->q_total[n] = 0;
++}
++
+ static void
+ ra_add_node_adjacency(struct ra_graph *g, unsigned int n1, unsigned int n2)
+ {
+@@ -544,31 +601,35 @@ ra_add_node_adjacency(struct ra_graph *g, unsigned int n1, unsigned int n2)
+ 
+    int n1_class = g->nodes[n1].class;
+    int n2_class = g->nodes[n2].class;
+-   g->nodes[n1].q_total += g->regs->classes[n1_class]->q[n2_class];
++   g->q_total[n1] += g->regs->classes[n1_class]->q[n2_class];
+ 
+    struct ra_list *adj = &g->nodes[n1].adjacency;
+    if (adj->size == adj->cap) {
+-      adj->cap = MAX2(64, adj->cap * 2);
++      adj->cap = adj->cap < 1024 ? MAX2(64, adj->cap * 2) :
++                                   adj->cap + adj->cap / 4;
+       adj->elems = reralloc(g, adj->elems, unsigned int, adj->cap);
+    }
+    adj->elems[adj->size++] = n2;
++   g->num_entries++;
+ }
+ 
+ static void
+ ra_node_remove_adjacency(struct ra_graph *g, unsigned int n1, unsigned int n2)
+ {
+    assert(n1 != n2);
+-   ra_clear_adjacency_bit(g, n1, n2);
++   if (g->adjacency)
++      ra_clear_adjacency_bit(g, n1, n2);
+ 
+    int n1_class = g->nodes[n1].class;
+    int n2_class = g->nodes[n2].class;
+-   g->nodes[n1].q_total -= g->regs->classes[n1_class]->q[n2_class];
++   g->q_total[n1] -= g->regs->classes[n1_class]->q[n2_class];
+ 
+    struct ra_list *adj = &g->nodes[n1].adjacency;
+    for (unsigned i = 0; i < adj->size; i++) {
+       if (adj->elems[i] == n2) {
+          adj->elems[i] = adj->elems[adj->size - 1];
+          adj->size--;
++         g->num_entries--;
+          break;
+       }
+    }
+@@ -587,14 +648,22 @@ ra_realloc_interference_graph(struct ra_graph *g, unsigned int alloc)
+    alloc = align(alloc, BITSET_WORDBITS);
+    g->nodes = rerzalloc(g, g->nodes, struct ra_node, g->alloc, alloc);
+    g->nodes_extra = rerzalloc(g, g->nodes_extra, struct ra_node_extra, g->alloc, alloc);
+-   g->adjacency = rerzalloc(g, g->adjacency, BITSET_WORD,
+-                            BITSET_WORDS(ra_get_num_adjacency_bits(g->alloc)),
+-                            BITSET_WORDS(ra_get_num_adjacency_bits(alloc)));
++   if (alloc <= RA_MAX_MATRIX_NODES) {
++      g->adjacency = rerzalloc(g, g->adjacency, BITSET_WORD,
++                               BITSET_WORDS(ra_get_num_adjacency_bits(g->alloc)),
++                               BITSET_WORDS(ra_get_num_adjacency_bits(alloc)));
++   } else {
++      ralloc_free(g->adjacency);
++      g->adjacency = NULL;
++   }
++   g->dead = rerzalloc(g, g->dead, BITSET_WORD,
++                       BITSET_WORDS(g->alloc), BITSET_WORDS(alloc));
++   g->q_total = rerzalloc(g, g->q_total, unsigned int, g->alloc, alloc);
++   g->node_class = rerzalloc(g, g->node_class, uint16_t, g->alloc, alloc);
+ 
+    /* Initialize new nodes. */
+    for (unsigned i = g->alloc; i < alloc; i++) {
+       struct ra_node* node = g->nodes + i;
+-      node->q_total = 0;
+       node->reg = NO_REG;
+       g->nodes_extra[i].forced_reg = NO_REG;
+    }
+@@ -613,6 +682,13 @@ ra_realloc_interference_graph(struct ra_graph *g, unsigned int alloc)
+                                  bitset_count);
+    g->tmp.min_q_node = reralloc(g, g->tmp.min_q_node, unsigned int,
+                                 bitset_count);
++   g->tmp.q_total = reralloc(g, g->tmp.q_total, unsigned int, alloc);
++   g->tmp.pending_words = reralloc(g, g->tmp.pending_words, BITSET_WORD,
++                                   BITSET_WORDS(bitset_count));
++   g->tmp.dirty_words = reralloc(g, g->tmp.dirty_words, unsigned int,
++                                 bitset_count);
++   g->tmp.color_reg = reralloc(g, g->tmp.color_reg, uint8_t, alloc);
++   g->tmp.color_len = reralloc(g, g->tmp.color_len, uint8_t, alloc);
+ 
+    g->alloc = alloc;
+ }
+@@ -651,6 +727,7 @@ ra_set_node_class(struct ra_graph *g,
+                   unsigned int n, struct ra_class *class)
+ {
+    g->nodes[n].class = class->index;
++   g->node_class[n] = class->index;
+ }
+ 
+ struct ra_class *
+@@ -676,74 +753,263 @@ ra_add_node_interference(struct ra_graph *g,
+                          unsigned int n1, unsigned int n2)
+ {
+    assert(n1 < g->count && n2 < g->count);
+-   if (n1 != n2 && !ra_test_adjacency_bit(g, n1, n2)) {
++   if (n1 == n2)
++      return;
++
++   ra_revive_node(g, n1);
++   ra_revive_node(g, n2);
++
++   if (!ra_nodes_are_adjacent(g, n1, n2))
++      ra_add_new_node_interference(g, n1, n2);
++}
++
++void
++ra_add_new_node_interference(struct ra_graph *g,
++                             unsigned int n1, unsigned int n2)
++{
++   assert(n1 < g->count && n2 < g->count);
++   assert(!BITSET_TEST(g->dead, n1) && !BITSET_TEST(g->dead, n2));
++   assert(!ra_nodes_are_adjacent(g, n1, n2));
++
++   if (g->adjacency)
+       ra_set_adjacency_bit(g, n1, n2);
+-      ra_add_node_adjacency(g, n1, n2);
+-      ra_add_node_adjacency(g, n2, n1);
+-   }
++   ra_add_node_adjacency(g, n1, n2);
++   ra_add_node_adjacency(g, n2, n1);
+ }
+ 
+ void
+-ra_reset_node_interference(struct ra_graph *g, unsigned int n)
++ra_reserve_node_interference(struct ra_graph *g, unsigned int n,
++                             unsigned int count)
+ {
+    struct ra_list *adj = &g->nodes[n].adjacency;
+ 
+-   for (unsigned i = 0; i < adj->size; i++)
+-      ra_node_remove_adjacency(g, adj->elems[i], n);
++   if (adj->cap < count) {
++      adj->cap = count;
++      adj->elems = reralloc(g, adj->elems, unsigned int, adj->cap);
++   }
++}
++
++static bool
++ra_can_use_color_masks(const struct ra_graph *g)
++{
++#ifdef __SIZEOF_INT128__
++   if (g->select_reg_callback || g->regs->count > 128)
++      return false;
++
++   for (unsigned c = 0; c < g->regs->class_count; c++) {
++      const int len = g->regs->classes[c]->contig_len;
++      if (len < 1 || len > 63)
++         return false;
++   }
+ 
+-   g->nodes[n].q_total = 0;
+-   adj->size = 0;
++   return true;
++#else
++   return false;
++#endif
+ }
+ 
+ static void
+-update_pq_info(struct ra_graph *g, unsigned int n)
++ra_setup_class_tables(struct ra_graph *g)
+ {
+-   int i = n / BITSET_WORDBITS;
+-   int n_class = g->nodes[n].class;
+-   if (g->nodes[n].tmp.q_total < g->regs->classes[n_class]->p) {
+-      BITSET_SET(g->tmp.pq_test, n);
+-   } else if (g->tmp.min_q_total[i] != UINT_MAX) {
+-      /* Only update min_q_total and min_q_node if min_q_total != UINT_MAX so
+-       * that we don't update while we have stale data and accidentally mark
+-       * it as non-stale.  Also, in order to remain consistent with the old
+-       * naive implementation of the algorithm, we do a lexicographical sort
+-       * to ensure that we always choose the node with the highest node index.
+-       */
+-      if (g->nodes[n].tmp.q_total < g->tmp.min_q_total[i] ||
+-          (g->nodes[n].tmp.q_total == g->tmp.min_q_total[i] &&
+-           n > g->tmp.min_q_node[i])) {
+-         g->tmp.min_q_total[i] = g->nodes[n].tmp.q_total;
+-         g->tmp.min_q_node[i] = n;
++   const unsigned count = g->regs->class_count;
++
++   assert(count <= UINT16_MAX);
++
++   if (g->tmp.q_by_class)
++      return;
++
++   g->tmp.q_by_class = ralloc_array(g, unsigned int, count * count);
++   g->tmp.p_by_class = ralloc_array(g, unsigned int, count);
++
++   for (unsigned c = 0; c < count; c++) {
++      g->tmp.p_by_class[c] = g->regs->classes[c]->p;
++      for (unsigned c2 = 0; c2 < count; c2++)
++         g->tmp.q_by_class[c * count + c2] = g->regs->classes[c2]->q[c];
++   }
++}
++
++void
++ra_reset_node_interference(struct ra_graph *g, unsigned int n)
++{
++   struct ra_list *adj = &g->nodes[n].adjacency;
++
++   if (g->adjacency || !ra_can_use_color_masks(g)) {
++      for (unsigned i = 0; i < adj->size; i++)
++         ra_node_remove_adjacency(g, adj->elems[i], n);
++   } else {
++      ra_setup_class_tables(g);
++
++      const unsigned int *q = g->tmp.q_by_class +
++                              g->node_class[n] * g->regs->class_count;
++
++      for (unsigned i = 0; i < adj->size; i++) {
++         const unsigned n2 = adj->elems[i];
++
++         g->q_total[n2] -= q[g->node_class[n2]];
+       }
++
++      BITSET_SET(g->dead, n);
++
++      g->num_dead_entries += adj->size;
++      g->num_entries -= adj->size;
++      g->q_total[n] = 0;
++      ralloc_free(adj->elems);
++      adj->elems = NULL;
++      adj->size = 0;
++      adj->cap = 0;
++      return;
+    }
++
++   g->num_entries -= adj->size;
++   g->q_total[n] = 0;
++   adj->size = 0;
+ }
+ 
+ static void
+ add_node_to_stack(struct ra_graph *g, unsigned int n)
+ {
+-   int n_class = g->nodes[n].class;
+-
+    assert(!BITSET_TEST(g->tmp.in_stack, n));
+ 
+-   struct ra_list *adj = &g->nodes[n].adjacency;
+-   for (unsigned i = 0; i < adj->size; i++) {
+-      unsigned int n2 = adj->elems[i];
+-      unsigned int n2_class = g->nodes[n2].class;
++   const uint16_t *node_class = g->node_class;
++   const unsigned int *q = g->tmp.q_by_class +
++                           node_class[n] * g->regs->class_count;
++   const unsigned int *p = g->tmp.p_by_class;
++   unsigned int *q_total = g->tmp.q_total;
++   unsigned int *min_q_total = g->tmp.min_q_total;
++   unsigned int *min_q_node = g->tmp.min_q_node;
++   const struct ra_list *adj = &g->nodes[n].adjacency;
+ 
+-      if (!BITSET_TEST(g->tmp.in_stack, n2) &&
+-          !BITSET_TEST(g->tmp.reg_assigned, n2)) {
+-         assert(g->nodes[n2].tmp.q_total >= g->regs->classes[n2_class]->q[n_class]);
+-         g->nodes[n2].tmp.q_total -= g->regs->classes[n2_class]->q[n_class];
+-         update_pq_info(g, n2);
++   for (unsigned i = 0; i < adj->size; i++) {
++      const unsigned int n2 = adj->elems[i];
++      const unsigned int n2_class = node_class[n2];
++      const unsigned int word = n2 / BITSET_WORDBITS;
++      const unsigned int total = q_total[n2] - q[n2_class];
++
++      q_total[n2] = total;
++
++      if (total < p[n2_class]) {
++         q_total[n2] = RA_IGNORED_Q_TOTAL;
++         BITSET_SET(g->tmp.pq_test, n2);
++         BITSET_SET(g->tmp.pending_words, word);
++      } else if (total <= min_q_total[word] &&
++                 (total < min_q_total[word] || n2 > min_q_node[word])) {
++         min_q_total[word] = total;
++         min_q_node[word] = n2;
+       }
+    }
+ 
++   q_total[n] = RA_IGNORED_Q_TOTAL;
++
+    g->tmp.stack[g->tmp.stack_count] = n;
+    g->tmp.stack_count++;
+    BITSET_SET(g->tmp.in_stack, n);
+ 
+    /* Flag the min_q_total for n's block as dirty so it gets recalculated */
+-   g->tmp.min_q_total[n / BITSET_WORDBITS] = UINT_MAX;
++   const unsigned int n_word = n / BITSET_WORDBITS;
++   if (min_q_total[n_word] != 0) {
++      min_q_total[n_word] = 0;
++      g->tmp.dirty_words[g->tmp.num_dirty_words++] = n_word;
++   }
++}
++
++static int
++ra_last_pending_word(const struct ra_graph *g, int last)
++{
++   if (last < 0)
++      return -1;
++
++   int i = last / BITSET_WORDBITS;
++   BITSET_WORD bits = g->tmp.pending_words[i] &
++                      (~(BITSET_WORD)0 >> (BITSET_WORDBITS - 1 -
++                                           last % BITSET_WORDBITS));
++
++   while (!bits) {
++      if (--i < 0)
++         return -1;
++      bits = g->tmp.pending_words[i];
++   }
++
++   return i * BITSET_WORDBITS + util_last_bit(bits) - 1;
++}
++
++static void
++ra_update_dirty_words(struct ra_graph *g)
++{
++   for (unsigned d = 0; d < g->tmp.num_dirty_words; d++) {
++      const unsigned int i = g->tmp.dirty_words[d];
++      const BITSET_WORD skip = g->tmp.in_stack[i] | g->tmp.reg_assigned[i];
++      unsigned int min_q_total = RA_EMPTY_WORD_Q_TOTAL;
++      unsigned int min_q_node = UINT_MAX;
++
++      for (int j = BITSET_WORDBITS - 1; j >= 0; j--) {
++         const unsigned int n = i * BITSET_WORDBITS + j;
++
++         if (n >= g->count || (skip & BITSET_BIT(j)))
++            continue;
++
++         if (g->tmp.q_total[n] < min_q_total) {
++            min_q_total = g->tmp.q_total[n];
++            min_q_node = n;
++         }
++      }
++
++      g->tmp.min_q_total[i] = min_q_total;
++      g->tmp.min_q_node[i] = min_q_node;
++   }
++
++   g->tmp.num_dirty_words = 0;
++}
++
++#if defined(__GNUC__) && !defined(__clang__)
++__attribute__((optimize("O3")))
++#endif
++static int
++ra_min_of_block(const int *restrict values)
++{
++   int result = INT_MAX;
++
++   for (unsigned i = 0; i < RA_MIN_BLOCK_WORDS; i++)
++      result = values[i] < result ? values[i] : result;
++
++   return result;
++}
++
++static unsigned int
++ra_find_min_q_node(struct ra_graph *g)
++{
++   ra_update_dirty_words(g);
++
++   const unsigned int *min_q_total = g->tmp.min_q_total;
++   const int num_words = BITSET_WORDS(g->count);
++   int best = RA_EMPTY_WORD_Q_TOTAL;
++   int best_end = -1;
++   int end = num_words;
++
++   for (; end >= RA_MIN_BLOCK_WORDS; end -= RA_MIN_BLOCK_WORDS) {
++      const int value =
++         ra_min_of_block((const int *)min_q_total + end - RA_MIN_BLOCK_WORDS);
++
++      if (value < best) {
++         best = value;
++         best_end = end;
++      }
++   }
++
++   for (; end > 0; end--) {
++      if ((int)min_q_total[end - 1] < best) {
++         best = min_q_total[end - 1];
++         best_end = end;
++      }
++   }
++
++   if (best_end < 0)
++      return UINT_MAX;
++
++   int i = best_end - 1;
++   while (min_q_total[i] != (unsigned)best)
++      i--;
++
++   return g->tmp.min_q_node[i];
+ }
+ 
+ /**
+@@ -759,98 +1025,93 @@ add_node_to_stack(struct ra_graph *g, unsigned int n)
+ static void
+ ra_simplify(struct ra_graph *g)
+ {
+-   bool progress = true;
++   const unsigned int num_words = BITSET_WORDS(g->count);
+    unsigned int stack_optimistic_start = UINT_MAX;
+ 
+-   /* Figure out the high bit and bit mask for the first iteration of a loop
+-    * over BITSET_WORDs.
+-    */
+-   const unsigned int top_word_high_bit = (g->count - 1) % BITSET_WORDBITS;
++   if (g->num_dead_entries > g->num_entries / 8)
++      ra_purge_dead_entries(g);
++
++   ra_setup_class_tables(g);
+ 
+    /* Do a quick pre-pass to set things up */
+    g->tmp.stack_count = 0;
+-   for (int i = BITSET_WORDS(g->count) - 1, high_bit = top_word_high_bit;
+-        i >= 0; i--, high_bit = BITSET_WORDBITS - 1) {
++   g->tmp.num_dirty_words = 0;
++   memset(g->tmp.pending_words, 0,
++          BITSET_WORDS(num_words) * sizeof(BITSET_WORD));
++
++   for (unsigned i = 0; i < num_words; i++) {
+       g->tmp.in_stack[i] = 0;
+       g->tmp.reg_assigned[i] = 0;
+       g->tmp.pq_test[i] = 0;
+-      g->tmp.min_q_total[i] = UINT_MAX;
++      g->tmp.min_q_total[i] = 0;
+       g->tmp.min_q_node[i] = UINT_MAX;
+-      for (int j = high_bit; j >= 0; j--) {
+-         unsigned int n = i * BITSET_WORDBITS + j;
++      g->tmp.dirty_words[g->tmp.num_dirty_words++] = i;
++
++      for (unsigned j = 0; j < BITSET_WORDBITS; j++) {
++         const unsigned int n = i * BITSET_WORDBITS + j;
++
++         if (n >= g->count)
++            break;
++
+          g->nodes[n].reg = g->nodes_extra[n].forced_reg;
+-         g->nodes[n].tmp.q_total = g->nodes[n].q_total;
+          if (g->nodes[n].reg != NO_REG)
+             g->tmp.reg_assigned[i] |= BITSET_BIT(j);
+-         update_pq_info(g, n);
+-      }
+-   }
+-
+-   while (progress) {
+-      unsigned int min_q_total = UINT_MAX;
+-      unsigned int min_q_node = UINT_MAX;
+ 
+-      progress = false;
++         if (g->tmp.reg_assigned[i] & BITSET_BIT(j)) {
++            g->tmp.q_total[n] = RA_IGNORED_Q_TOTAL;
++         } else if ((g->dead[i] & BITSET_BIT(j)) ||
++                    g->q_total[n] < g->tmp.p_by_class[g->node_class[n]]) {
++            g->tmp.q_total[n] = RA_IGNORED_Q_TOTAL;
++            g->tmp.pq_test[i] |= BITSET_BIT(j);
++         } else {
++            g->tmp.q_total[n] = g->q_total[n];
++         }
++      }
+ 
+-      for (int i = BITSET_WORDS(g->count) - 1, high_bit = top_word_high_bit;
+-           i >= 0; i--, high_bit = BITSET_WORDBITS - 1) {
+-         BITSET_WORD mask = ~(BITSET_WORD)0 >> (31 - high_bit);
++      if (g->tmp.pq_test[i])
++         BITSET_SET(g->tmp.pending_words, i);
++   }
+ 
+-         BITSET_WORD skip = g->tmp.in_stack[i] | g->tmp.reg_assigned[i];
+-         if (skip == mask)
+-            continue;
++   while (true) {
++      bool progress = false;
+ 
++      for (int i = ra_last_pending_word(g, num_words - 1); i >= 0;
++           i = ra_last_pending_word(g, i - 1)) {
++         const BITSET_WORD skip = g->tmp.in_stack[i] | g->tmp.reg_assigned[i];
+          BITSET_WORD pq = g->tmp.pq_test[i] & ~skip;
+-         if (pq) {
+-            /* In this case, we have stuff we can immediately take off the
+-             * stack.  This also means that we're guaranteed to make progress
+-             * and we don't need to bother updating lowest_q_total because we
+-             * know we're going to loop again before attempting to do anything
+-             * optimistic.
+-             */
+-            for (int j = high_bit; j >= 0; j--) {
+-               if (pq & BITSET_BIT(j)) {
+-                  unsigned int n = i * BITSET_WORDBITS + j;
+-                  assert(n < g->count);
+-                  add_node_to_stack(g, n);
+-                  /* add_node_to_stack() may update pq_test for this word so
+-                   * we need to update our local copy.
+-                   */
+-                  pq = g->tmp.pq_test[i] & ~skip;
+-                  progress = true;
+-               }
+-            }
+-         } else if (!progress) {
+-            if (g->tmp.min_q_total[i] == UINT_MAX) {
+-               /* The min_q_total and min_q_node are dirty because we added
+-                * one of these nodes to the stack.  It needs to be
+-                * recalculated.
++
++         /* In this case, we have stuff we can immediately take off the
++          * stack.  This also means that we're guaranteed to make progress
++          * and we don't need to bother updating lowest_q_total because we
++          * know we're going to loop again before attempting to do anything
++          * optimistic.
++          */
++         for (int j = BITSET_WORDBITS - 1; j >= 0; j--) {
++            if (pq & BITSET_BIT(j)) {
++               add_node_to_stack(g, i * BITSET_WORDBITS + j);
++               /* add_node_to_stack() may update pq_test for this word so
++                * we need to update our local copy.
+                 */
+-               for (int j = high_bit; j >= 0; j--) {
+-                  if (skip & BITSET_BIT(j))
+-                     continue;
+-
+-                  unsigned int n = i * BITSET_WORDBITS + j;
+-                  assert(n < g->count);
+-                  if (g->nodes[n].tmp.q_total < g->tmp.min_q_total[i]) {
+-                     g->tmp.min_q_total[i] = g->nodes[n].tmp.q_total;
+-                     g->tmp.min_q_node[i] = n;
+-                  }
+-               }
+-            }
+-            if (g->tmp.min_q_total[i] < min_q_total) {
+-               min_q_node = g->tmp.min_q_node[i];
+-               min_q_total = g->tmp.min_q_total[i];
++               pq = g->tmp.pq_test[i] & ~skip;
++               progress = true;
+             }
+          }
++
++         if (!(g->tmp.pq_test[i] &
++               ~(g->tmp.in_stack[i] | g->tmp.reg_assigned[i])))
++            BITSET_CLEAR(g->tmp.pending_words, i);
+       }
+ 
+-      if (!progress && min_q_total != UINT_MAX) {
++      if (!progress) {
++         const unsigned int n = ra_find_min_q_node(g);
++
++         if (n == UINT_MAX)
++            break;
++
+          if (stack_optimistic_start == UINT_MAX)
+             stack_optimistic_start = g->tmp.stack_count;
+ 
+-         add_node_to_stack(g, min_q_node);
+-         progress = true;
++         add_node_to_stack(g, n);
+       }
+    }
+ 
+@@ -933,6 +1194,52 @@ ra_compute_available_regs(struct ra_graph *g, unsigned int n, BITSET_WORD *regs)
+    return false;
+ }
+ 
++#ifdef __SIZEOF_INT128__
++static void
++ra_set_color(struct ra_graph *g, unsigned int n, unsigned int reg)
++{
++   g->tmp.color_reg[n] = reg;
++   g->tmp.color_len[n] = g->regs->classes[g->nodes[n].class]->contig_len;
++}
++
++static void
++ra_setup_colors(struct ra_graph *g)
++{
++   memset(g->tmp.color_reg, 0, g->count);
++   memset(g->tmp.color_len, 0, g->count);
++
++   for (unsigned n = 0; n < g->count; n++) {
++      if (BITSET_TEST(g->tmp.reg_assigned, n) && !BITSET_TEST(g->dead, n))
++         ra_set_color(g, n, g->nodes[n].reg);
++   }
++}
++
++static unsigned int
++ra_find_free_reg(struct ra_graph *g, unsigned int n, unsigned int start)
++{
++   const struct ra_class *c = g->regs->classes[g->nodes[n].class];
++   const struct ra_list *adj = &g->nodes[n].adjacency;
++   const uint8_t *color_reg = g->tmp.color_reg;
++   const uint8_t *color_len = g->tmp.color_len;
++   unsigned __int128 used = 0;
++
++   for (unsigned i = 0; i < adj->size; i++) {
++      const unsigned int n2 = adj->elems[i];
++      used |= (unsigned __int128)((1ull << color_len[n2]) - 1) << color_reg[n2];
++   }
++
++   const uint64_t mask = (1ull << c->contig_len) - 1;
++   for (unsigned ri = 0; ri < g->regs->count; ri++) {
++      const unsigned int r = (start + ri) % g->regs->count;
++      if (reg_belongs_to_class(r, (struct ra_class *)c) &&
++          !((uint64_t)(used >> r) & mask))
++         return r;
++   }
++
++   return NO_REG;
++}
++#endif
++
+ /**
+  * Pops nodes from the stack back into the graph, coloring them with
+  * registers as they go.
+@@ -949,6 +1256,12 @@ ra_select(struct ra_graph *g)
+    if (g->select_reg_callback)
+       select_regs = malloc(BITSET_BYTES(g->regs->count));
+ 
++#ifdef __SIZEOF_INT128__
++   const bool use_color_masks = ra_can_use_color_masks(g);
++   if (use_color_masks)
++      ra_setup_colors(g);
++#endif
++
+    while (g->tmp.stack_count != 0) {
+       unsigned int ri;
+       unsigned int r = -1;
+@@ -969,6 +1282,14 @@ ra_select(struct ra_graph *g)
+          r = g->select_reg_callback(n, select_regs, g->select_reg_callback_data,
+                                     g->tmp.stack_count - 1 >= g->tmp.stack_optimistic_start);
+          assert(r < g->regs->count);
++#ifdef __SIZEOF_INT128__
++      } else if (use_color_masks) {
++         r = ra_find_free_reg(g, n, start_search_reg);
++         if (r == NO_REG)
++            return false;
++         if (!BITSET_TEST(g->dead, n))
++            ra_set_color(g, n, r);
++#endif
+       } else {
+          /* Find the lowest-numbered reg which is not used by a member
+           * of the graph adjacent to us.
+@@ -1059,23 +1380,13 @@ ra_set_node_reg(struct ra_graph *g, unsigned int n, unsigned int reg)
+ static float
+ ra_get_spill_benefit(struct ra_graph *g, unsigned int n)
+ {
+-   float benefit = 0;
+-   int n_class = g->nodes[n].class;
+-
+    /* Define the benefit of eliminating an interference between n, n2
+     * through spilling as q(C, B) / p(C).  This is similar to the
+     * "count number of edges" approach of traditional graph coloring,
+     * but takes classes into account.
+     */
+-   struct ra_list *adj = &g->nodes[n].adjacency;
+-   for (unsigned i = 0; i < adj->size; i++) {
+-      unsigned int n2 = adj->elems[i];
+-      unsigned int n2_class = g->nodes[n2].class;
+-      benefit += ((float)g->regs->classes[n_class]->q[n2_class] /
+-                  g->regs->classes[n_class]->p);
+-   }
+-
+-   return benefit;
++   return (float)g->q_total[n] /
++          g->regs->classes[g->nodes[n].class]->p;
+ }
+ 
+ float
+diff --git a/src/util/register_allocate.h b/src/util/register_allocate.h
+index c4b91f2..bc55ec6 100644
+--- a/src/util/register_allocate.h
++++ b/src/util/register_allocate.h
+@@ -123,6 +123,10 @@ void ra_set_select_reg_callback(struct ra_graph *g,
+                                 void *data);
+ void ra_add_node_interference(struct ra_graph *g,
+                               unsigned int n1, unsigned int n2);
++void ra_add_new_node_interference(struct ra_graph *g,
++                                  unsigned int n1, unsigned int n2);
++void ra_reserve_node_interference(struct ra_graph *g, unsigned int n,
++                                  unsigned int count);
+ void ra_reset_node_interference(struct ra_graph *g, unsigned int n);
+ /** @} */
+ 
+diff --git a/src/util/register_allocate_internal.h b/src/util/register_allocate_internal.h
+index e830651..05c2281 100644
+--- a/src/util/register_allocate_internal.h
++++ b/src/util/register_allocate_internal.h
+@@ -106,21 +106,6 @@ struct ra_node {
+ 
+    /* Register, if assigned, or NO_REG. */
+    unsigned int reg;
+-
+-   /**
+-    * The q total, as defined in the Runeson/Nyström paper, for all the
+-    * interfering nodes not in the stack.
+-    */
+-   unsigned int q_total;
+-
+-   /* Temporary data for the algorithm to scratch around in */
+-   struct {
+-      /**
+-       * Temporary version of q_total which we decrement as things are placed
+-       * into the stack.
+-       */
+-      unsigned int q_total;
+-   } tmp;
+ };
+ 
+ struct ra_node_extra {
+@@ -150,6 +135,17 @@ struct ra_graph {
+ 
+    unsigned int alloc; /**< count of nodes allocated. */
+ 
++   /**
++    * The q total, as defined in the Runeson/Nyström paper, for all the
++    * interfering nodes not in the stack.
++    */
++   unsigned int *q_total;
++   uint16_t *node_class;
++
++   BITSET_WORD *dead;
++   uint64_t num_entries;
++   uint64_t num_dead_entries;
++
+    ra_select_reg_callback select_reg_callback;
+    void *select_reg_callback_data;
+ 
+@@ -181,6 +177,15 @@ struct ra_graph {
+        * stack.
+        */
+       unsigned int stack_optimistic_start;
++
++      unsigned int *q_total;
++      BITSET_WORD *pending_words;
++      unsigned int *dirty_words;
++      unsigned int num_dirty_words;
++      uint8_t *color_reg;
++      uint8_t *color_len;
++      unsigned int *q_by_class;
++      unsigned int *p_by_class;
+    } tmp;
+ };
+ 

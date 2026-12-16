@@ -1,0 +1,135 @@
+From c2ab356bd9a5117534951aae681fed11dbbf15c2 Mon Sep 17 00:00:00 2001
+From: Caio Oliveira <caio.oliveira@intel.com>
+Date: Sun, 29 Nov 2026 18:48:03 -0800
+Subject: [PATCH 1/2] util/ra: Zero q_total in ra_reset_node_interference()
+
+The function already clears adj->size and decrements the previous
+neighbors' q_total, but was missing clearing q_total for the node being
+reset.  This stale value was affecting the choices made by the
+algorithm, and prevented those nodes from being simplified trivially in
+some cases.
+
+Fossil results for DG2:
+
+```
+Totals from 9228 (0.50% of 1830232) affected shaders:
+Instrs: 24491402 -> 24475005 (-0.07%); split: -0.23%, +0.16%
+CodeSize: 386887056 -> 386672112 (-0.06%); split: -0.37%, +0.31%
+Cycle count: 2544263003 -> 2520358305 (-0.94%); split: -1.43%, +0.49%
+Spill count: 546928 -> 546961 (+0.01%); split: -0.62%, +0.63%
+Fill count: 463226 -> 458655 (-0.99%); split: -1.90%, +0.92%
+Scratch Memory Size: 21039104 -> 21007360 (-0.15%); split: -0.33%, +0.18%
+```
+
+Assisted-by: LLM
+---
+ src/util/register_allocate.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
+index fdea4bc78e7b..52243275b20a 100644
+--- a/src/util/register_allocate.c
++++ b/src/util/register_allocate.c
+@@ -691,6 +691,7 @@ ra_reset_node_interference(struct ra_graph *g, unsigned int n)
+    for (unsigned i = 0; i < adj->size; i++)
+       ra_node_remove_adjacency(g, adj->elems[i], n);
+ 
++   g->nodes[n].q_total = 0;
+    adj->size = 0;
+ }
+ 
+-- 
+GitLab
+
+
+From c6ce4fe9f5a17fa4dcd1e39411e09f86c39f9933 Mon Sep 17 00:00:00 2001
+From: Caio Oliveira <caio.oliveira@intel.com>
+Date: Tue, 1 Dec 2026 18:32:13 -0800
+Subject: [PATCH 2/2] brw/ra: Don't add interference with already-spilled VGRFs
+
+When a VGRF is spilled, its interference in the graph is reset, but
+its live range remains.  In subsequent calls to setup_live_interference()
+this produces edges between new spill temporaries and the already-spilled
+VGRF.  These edges are unnecessary, bloat the graph, and affect register
+allocation.
+
+To avoid this, make the live range of spilled VGRFs empty for
+setup_live_interference().  Track the ranges with a pointer that starts
+at live.vgrf_range, and on the first spill copy it to a mutable array so
+spilled ranges can be emptied without modifying live.vgrf_range (which
+is still used for scratch slot packing).
+
+Fossil results for DG2:
+
+```
+Totals from 8109 (0.44% of 1830232) affected shaders:
+Instrs: 21449110 -> 21419960 (-0.14%); split: -0.28%, +0.15%
+CodeSize: 342411840 -> 341771824 (-0.19%); split: -0.45%, +0.26%
+Cycle count: 2119739573 -> 2073026108 (-2.20%); split: -2.82%, +0.62%
+Spill count: 540939 -> 539431 (-0.28%); split: -0.65%, +0.37%
+Fill count: 451956 -> 439708 (-2.71%); split: -3.13%, +0.42%
+Scratch Memory Size: 19847168 -> 19822592 (-0.12%)
+```
+
+Assisted-by: LLM
+---
+ src/intel/compiler/brw/brw_reg_allocate.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/brw/brw_reg_allocate.cpp b/src/intel/compiler/brw/brw_reg_allocate.cpp
+index 510d312dbde8..121d086f149c 100644
+--- a/src/intel/compiler/brw/brw_reg_allocate.cpp
++++ b/src/intel/compiler/brw/brw_reg_allocate.cpp
+@@ -290,6 +290,8 @@ public:
+       spill_vgrf_ip = NULL;
+       spill_vgrf_ip_alloc = 0;
+       spill_node_count = 0;
++      vgrf_range = live.vgrf_range;
++      spill_vgrf_range = NULL;
+       debug_limit_registers =
+          (intel_threads_per_eu_min != (uint32_t)-1 ||
+           intel_threads_per_eu_set != (uint32_t)-1) &&
+@@ -442,6 +444,8 @@ private:
+    int *spill_vgrf_ip;
+    int spill_vgrf_ip_alloc;
+    int spill_node_count;
++   const brw_range *vgrf_range;
++   brw_range *spill_vgrf_range;
+    bool debug_limit_registers;
+ 
+    /* Scratch byte ranges assigned to spilled VGRFs. */
+@@ -509,6 +513,8 @@ brw_reg_alloc::setup_live_interference(unsigned node, brw_range ip_range)
+ 
+    const brw_range clipped_ip_range = clip_end(ip_range, 1);
+ 
++   const brw_range *ranges = vgrf_range;
++
+    /* Add interference with every vgrf whose live range intersects this
+     * node's.  We only need to look at nodes below this one as the reflexivity
+     * of interference will take care of the rest.
+@@ -520,7 +526,7 @@ brw_reg_alloc::setup_live_interference(unsigned node, brw_range ip_range)
+       /* Clip the ranges so the end of a live range can overlap with
+        * the start of another live range.  See details in vgrfs_interfere().
+        */
+-      if (overlaps(clip_end(live.vgrf_range[vgrf], 1),
++      if (overlaps(clip_end(ranges[vgrf], 1),
+                    clipped_ip_range))
+          ra_add_node_interference(g, node, n2);
+    }
+@@ -1526,6 +1532,13 @@ brw_reg_alloc::spill_reg(unsigned spill_reg)
+    /* We're about to replace all uses of this register.  It no longer
+     * conflicts with anything so we can get rid of its interference.
+     */
++   if (!spill_vgrf_range) {
++      spill_vgrf_range = ralloc_array(mem_ctx, brw_range, live.num_vgrfs);
++      memcpy(spill_vgrf_range, live.vgrf_range,
++             live.num_vgrfs * sizeof(brw_range));
++      vgrf_range = spill_vgrf_range;
++   }
++   spill_vgrf_range[spill_reg] = { 0, 0 };
+    ra_set_node_spill_cost(g, first_vgrf_node + spill_reg, 0);
+    ra_reset_node_interference(g, first_vgrf_node + spill_reg);
+ 
+-- 
+GitLab
+

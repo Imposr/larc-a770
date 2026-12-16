@@ -1,0 +1,73 @@
+From 3374acb76681e163f460b3678c1dbf18b55c9230 Mon Sep 17 00:00:00 2001
+From: Ali Milhim <alimilhim5@gmail.com>
+Date: Thu, 12 Nov 2026 14:17:40 +0200
+Subject: [PATCH] util/ra: use a 64-bit index when setting adjacency bits
+
+ra_test_adjacency_bit() takes a 64-bit index since e9cc1633a225, but
+ra_set_adjacency_bit() and ra_clear_adjacency_bit() still cut it to 32
+bits. With more than ~92k nodes, set and test then disagree: an existing
+interference looks new and is appended to the adjacency lists again, and
+the wrong bit gets set for some other pair of nodes.
+
+brw rebuilds interference after every spill, so for large shaders the
+lists kept growing until register allocation ran out of memory.
+
+Closes: https://gitlab.freedesktop.org/mesa/mesa/-/issues/16557
+
+Cc: mesa-stable
+Reviewed-by: Karol Herbst <kherbst@redhat.com>
+---
+ src/util/register_allocate.c              |  4 ++--
+ src/util/tests/register_allocate_test.cpp | 18 ++++++++++++++++++
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
+index fdea4bc78e7b..369b7ab5b4a9 100644
+--- a/src/util/register_allocate.c
++++ b/src/util/register_allocate.c
+@@ -526,14 +526,14 @@ ra_test_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+ static void
+ ra_set_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+ {
+-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
++   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
+    BITSET_SET(g->adjacency, index);
+ }
+ 
+ static void
+ ra_clear_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+ {
+-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
++   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
+    BITSET_CLEAR(g->adjacency, index);
+ }
+ 
+diff --git a/src/util/tests/register_allocate_test.cpp b/src/util/tests/register_allocate_test.cpp
+index 498985e4933b..76aaec0aa977 100644
+--- a/src/util/tests/register_allocate_test.cpp
++++ b/src/util/tests/register_allocate_test.cpp
+@@ -279,3 +279,21 @@ TEST_F(ra_test, serialization_roundtrip)
+    blob_finish(&blob);
+ }
+ 
++/* Above ~92k nodes the adjacency bit index is larger than UINT32_MAX.  Check
++ * that it isn't truncated, so the same interference isn't added twice.
++ */
++TEST_F(ra_test, interference_large_index)
++{
++   struct ra_regs *regs = ra_alloc_reg_set(mem_ctx, 1, true);
++   struct ra_class *c = ra_alloc_reg_class(regs);
++   ra_class_add_reg(c, 0);
++   ra_set_finalize(regs, NULL);
++
++   const unsigned count = 92683;
++   struct ra_graph *g = ra_alloc_interference_graph(regs, count);
++   ralloc_steal(mem_ctx, g);
++
++   ra_add_node_interference(g, count - 1, count - 2);
++   ra_add_node_interference(g, count - 1, count - 2);
++   EXPECT_EQ(g->nodes[count - 1].adjacency.size, 1);
++}
+-- 
+GitLab
+

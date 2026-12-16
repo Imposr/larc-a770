@@ -1,0 +1,7 @@
+driver/
+build/
+state/
+shaders/
+logs/
+settings.env
+dist/

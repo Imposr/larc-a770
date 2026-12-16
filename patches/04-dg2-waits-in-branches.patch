@@ -1,0 +1,468 @@
+Generated-by: LLM
+
+diff --git a/src/intel/compiler/brw/brw_nir_lower_divergent_barriers.c b/src/intel/compiler/brw/brw_nir_lower_divergent_barriers.c
+index 1686bd6..e1e2a8f 100644
+--- a/src/intel/compiler/brw/brw_nir_lower_divergent_barriers.c
++++ b/src/intel/compiler/brw/brw_nir_lower_divergent_barriers.c
+@@ -212,6 +212,451 @@ insert_active_thread_barriers_epilogue(struct active_thread_lowering_state *stat
+    nir_pop_if(&b, NULL);
+ }
+ 
++struct wait_hoist_state {
++   nir_function_impl *impl;
++   nir_builder b;
++   struct set *divergent_ifs;
++   struct set *divergent_loops;
++   struct set *shared_loops;
++   nir_variable *round_slots;
++   nir_def *round_reg;
++};
++
++struct loop_wait {
++   nir_instr *barrier;
++   nir_cf_node *loop;
++};
++
++static bool
++is_wait(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++   return intrin->intrinsic == nir_intrinsic_barrier &&
++          nir_intrinsic_execution_scope(intrin) == SCOPE_WORKGROUP;
++}
++
++static bool
++contains_wait(nir_cf_node *node)
++{
++   nir_foreach_block_in_cf_node(block, node) {
++      nir_foreach_instr(instr, block) {
++         if (is_wait(instr))
++            return true;
++      }
++   }
++
++   return false;
++}
++
++static void
++collect_divergent_nodes(struct wait_hoist_state *state, struct exec_list *list)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++
++         if (nir_if_first_then_block(nif)->divergent)
++            _mesa_set_add(state->divergent_ifs, node);
++
++         collect_divergent_nodes(state, &nif->then_list);
++         collect_divergent_nodes(state, &nif->else_list);
++      } else if (node->type == nir_cf_node_loop) {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++
++         if (nir_loop_first_block(loop)->divergent || loop->divergent_continue)
++            _mesa_set_add(state->divergent_loops, node);
++
++         collect_divergent_nodes(state, &loop->body);
++      }
++   }
++}
++
++static void
++collect_list_waits(struct wait_hoist_state *state, struct exec_list *list,
++                   struct util_dynarray *waits)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_block) {
++         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
++            if (is_wait(instr)) {
++               struct loop_wait wait = { .barrier = instr };
++               util_dynarray_append(waits, wait);
++            }
++         }
++      } else if (_mesa_set_search(state->shared_loops, node)) {
++         struct loop_wait wait = { .loop = node };
++         util_dynarray_append(waits, wait);
++      }
++   }
++}
++
++static nir_cursor
++before_wait(const struct loop_wait *wait)
++{
++   return wait->barrier ? nir_before_instr(wait->barrier) :
++                          nir_before_cf_node(wait->loop);
++}
++
++static nir_cursor
++after_wait(const struct loop_wait *wait)
++{
++   return wait->barrier ? nir_after_instr(wait->barrier) :
++                          nir_after_cf_node(wait->loop);
++}
++
++static void
++pull_wait_out_of_if(struct wait_hoist_state *state, nir_if *nif, bool in_then)
++{
++   struct exec_list *branch = in_then ? &nif->then_list : &nif->else_list;
++   struct util_dynarray waits;
++
++   util_dynarray_init(&waits, NULL);
++   collect_list_waits(state, branch, &waits);
++
++   if (util_dynarray_num_elements(&waits, struct loop_wait) == 0) {
++      util_dynarray_fini(&waits);
++      return;
++   }
++
++   struct loop_wait first = *(struct loop_wait *)util_dynarray_begin(&waits);
++   util_dynarray_fini(&waits);
++
++   nir_cf_list rest, wait;
++   nir_cf_extract(&rest, after_wait(&first), nir_after_cf_list(branch));
++   nir_cf_extract(&wait, before_wait(&first), nir_after_cf_list(branch));
++
++   state->b.cursor =
++      nir_cf_reinsert(&wait, nir_after_cf_node(&nif->cf_node));
++
++   if (exec_list_is_empty(&rest.list))
++      return;
++
++   nir_if *second = nir_push_if(&state->b, nif->condition.ssa);
++   nir_pop_if(&state->b, second);
++   nir_cf_reinsert(&rest, nir_before_cf_list(in_then ? &second->then_list :
++                                                       &second->else_list));
++   _mesa_set_add(state->divergent_ifs, &second->cf_node);
++}
++
++static void
++collect_last_instrs(struct exec_list *list, struct set *only,
++                    struct util_dynarray *instrs)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_block) {
++         nir_instr *last = nir_block_last_instr(nir_cf_node_as_block(node));
++
++         if (last && (only ? _mesa_set_search(only, last) != NULL :
++                             last->type == nir_instr_type_jump))
++            util_dynarray_append(instrs, last);
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++
++         collect_last_instrs(&nif->then_list, only, instrs);
++         collect_last_instrs(&nif->else_list, only, instrs);
++      }
++   }
++}
++
++static void
++wrap_loop_section(struct wait_hoist_state *state, nir_cursor begin,
++                  nir_cursor end, nir_def *active, nir_def *skip,
++                  struct set *exits)
++{
++   nir_builder *b = &state->b;
++   nir_cf_list section;
++
++   b->cursor = nir_cf_extract(&section, begin, end);
++   if (exec_list_is_empty(&section.list))
++      return;
++
++   struct util_dynarray section_exits;
++   util_dynarray_init(&section_exits, NULL);
++   collect_last_instrs(&section.list, exits, &section_exits);
++
++   nir_def *enter = nir_load_reg(b, active);
++   if (skip)
++      enter = nir_iand(b, enter, nir_inot(b, nir_load_reg(b, skip)));
++
++   nir_if *nif = nir_push_if(b, enter);
++
++   if (util_dynarray_num_elements(&section_exits, nir_instr *) == 0) {
++      nir_pop_if(b, nif);
++      nir_cf_reinsert(&section, nir_before_cf_list(&nif->then_list));
++   } else {
++      nir_loop *once = nir_push_loop(b);
++      nir_pop_loop(b, once);
++      nir_pop_if(b, nif);
++      nir_cf_reinsert(&section, nir_before_cf_list(&once->body));
++
++      util_dynarray_foreach(&section_exits, nir_instr *, instr) {
++         b->cursor = nir_after_instr(*instr);
++         nir_jump(b, nir_jump_break);
++      }
++
++      if (!nir_block_ends_in_jump(nir_loop_last_block(once))) {
++         b->cursor = nir_after_cf_list(&once->body);
++         nir_jump(b, nir_jump_break);
++      }
++   }
++
++   util_dynarray_fini(&section_exits);
++}
++
++static void
++make_loop_shared(struct wait_hoist_state *state, nir_loop *loop)
++{
++   nir_builder *b = &state->b;
++   nir_shader *nir = state->impl->function->shader;
++
++   if (!state->round_reg) {
++      state->round_reg = nir_decl_reg(b, 1, 32, 0);
++      b->cursor = nir_after_def(state->round_reg);
++      nir_store_reg(b, nir_imm_int(b, 1), state->round_reg);
++
++      state->round_slots =
++         nir_variable_create(nir, nir_var_mem_shared,
++                             glsl_array_type(glsl_uint_type(), 2, 4),
++                             "brw_wait_rounds");
++      state->round_slots->data.how_declared = nir_var_hidden;
++   }
++
++   struct util_dynarray jumps;
++   util_dynarray_init(&jumps, NULL);
++   collect_last_instrs(&loop->body, NULL, &jumps);
++
++   bool has_continue = false;
++   util_dynarray_foreach(&jumps, nir_instr *, instr)
++      has_continue |= nir_instr_as_jump(*instr)->type == nir_jump_continue;
++
++   nir_def *active = nir_decl_reg(b, 1, 1, 0);
++   b->cursor = nir_after_def(active);
++   nir_store_reg(b, nir_imm_false(b), active);
++
++   nir_def *skip = NULL;
++   if (has_continue) {
++      skip = nir_decl_reg(b, 1, 1, 0);
++      b->cursor = nir_after_def(skip);
++      nir_store_reg(b, nir_imm_false(b), skip);
++   }
++
++   b->cursor = nir_before_cf_node(&loop->cf_node);
++   nir_store_reg(b, nir_imm_true(b), active);
++
++   struct set *exits = _mesa_pointer_set_create(NULL);
++   util_dynarray_foreach(&jumps, nir_instr *, instr) {
++      bool is_break = nir_instr_as_jump(*instr)->type == nir_jump_break;
++
++      b->cursor = nir_before_instr(*instr);
++      nir_def *value = nir_imm_bool(b, !is_break);
++      nir_store_reg(b, value, is_break ? active : skip);
++      _mesa_set_add(exits, nir_instr_prev(*instr));
++      nir_instr_remove(*instr);
++   }
++   util_dynarray_fini(&jumps);
++
++   struct util_dynarray waits;
++   util_dynarray_init(&waits, NULL);
++   collect_list_waits(state, &loop->body, &waits);
++
++   nir_instr *check = NULL;
++   util_dynarray_foreach(&waits, struct loop_wait, wait) {
++      if (wait->barrier) {
++         check = wait->barrier;
++         break;
++      }
++   }
++
++   int num_waits = util_dynarray_num_elements(&waits, struct loop_wait);
++   const struct loop_wait *wait = util_dynarray_begin(&waits);
++
++   for (int i = num_waits; i >= 0; i--) {
++      wrap_loop_section(state,
++                        i > 0 ? after_wait(&wait[i - 1]) :
++                                nir_before_cf_list(&loop->body),
++                        i < num_waits ? before_wait(&wait[i]) :
++                                        nir_after_cf_list(&loop->body),
++                        active, skip, exits);
++   }
++   util_dynarray_fini(&waits);
++   _mesa_set_destroy(exits, NULL);
++
++   if (skip) {
++      b->cursor = nir_after_cf_list(&loop->body);
++      nir_store_reg(b, nir_imm_false(b), skip);
++   }
++
++   if (!check) {
++      b->cursor = nir_before_cf_list(&loop->body);
++      check = &nir_barrier(b,
++                           .execution_scope = SCOPE_WORKGROUP,
++                           .memory_scope = SCOPE_WORKGROUP,
++                           .memory_semantics = NIR_MEMORY_ACQ_REL,
++                           .memory_modes = nir_var_mem_shared)->instr;
++   }
++
++   nir_intrinsic_instr *barrier = nir_instr_as_intrinsic(check);
++   nir_intrinsic_set_memory_scope(barrier,
++      MAX2(nir_intrinsic_memory_scope(barrier), SCOPE_WORKGROUP));
++   nir_intrinsic_set_memory_semantics(barrier,
++      nir_intrinsic_memory_semantics(barrier) | NIR_MEMORY_ACQ_REL);
++   nir_intrinsic_set_memory_modes(barrier,
++      nir_intrinsic_memory_modes(barrier) | nir_var_mem_shared);
++
++   b->cursor = nir_before_instr(check);
++   nir_def *round = nir_load_reg(b, state->round_reg);
++   nir_def *slot = nir_iand_imm(b, round, 1);
++   nir_push_if(b, nir_load_reg(b, active));
++   nir_store_array_var(b, state->round_slots, slot, round, 0x1);
++   nir_pop_if(b, NULL);
++
++   b->cursor = nir_after_instr(check);
++   nir_store_reg(b, nir_iadd_imm(b, round, 1), state->round_reg);
++   nir_def *latest = nir_load_array_var(b, state->round_slots, slot);
++   nir_break_if(b, nir_ine(b, latest, round));
++
++   _mesa_set_add(state->shared_loops, &loop->cf_node);
++}
++
++static void
++lift_waits(struct wait_hoist_state *state, struct exec_list *list, bool force)
++{
++   nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(list),
++                                      node);
++
++   for (; node; node = nir_cf_node_next(node)) {
++      if (node->type == nir_cf_node_block || !contains_wait(node) ||
++          _mesa_set_search(state->shared_loops, node))
++         continue;
++
++      if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         bool split = force || _mesa_set_search(state->divergent_ifs, node);
++
++         lift_waits(state, &nif->then_list, split);
++         lift_waits(state, &nif->else_list, split);
++
++         if (split) {
++            pull_wait_out_of_if(state, nif, true);
++            pull_wait_out_of_if(state, nif, false);
++         }
++      } else {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++         bool share = force || _mesa_set_search(state->divergent_loops, node);
++
++         lift_waits(state, &loop->body, share);
++
++         if (share)
++            make_loop_shared(state, loop);
++      }
++   }
++}
++
++static bool
++must_rematerialize(nir_instr *instr)
++{
++   switch (instr->type) {
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return true;
++   case nir_instr_type_intrinsic:
++      return nir_instr_as_intrinsic(instr)->intrinsic ==
++             nir_intrinsic_resource_intel;
++   default:
++      return false;
++   }
++}
++
++static bool
++rematerialize_misplaced(nir_function_impl *impl)
++{
++   bool progress = false;
++   nir_builder b = nir_builder_create(impl);
++
++   nir_metadata_require(impl, nir_metadata_block_index |
++                              nir_metadata_dominance);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (!must_rematerialize(instr))
++            continue;
++
++         nir_def *def = nir_instr_def(instr);
++         nir_foreach_use_including_if_safe(use, def) {
++            if (nir_block_dominates(block, nir_src_get_block(use)))
++               continue;
++
++            b.cursor = nir_before_src(use);
++            nir_instr *clone = nir_instr_clone(b.shader, instr);
++            nir_builder_instr_insert(&b, clone);
++            nir_src_rewrite(use, nir_instr_def(clone));
++            progress = true;
++         }
++      }
++   }
++
++   return progress;
++}
++
++static bool
++hoist_waits(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   bool progress = false;
++
++   if (nir_lower_halt_to_return(nir)) {
++      nir_progress(true, impl, nir_metadata_none);
++      nir_opt_remove_phis(nir);
++      nir_lower_returns_impl(impl);
++      progress = true;
++   }
++
++   nir_divergence_analysis_impl(impl, nir_divergence_across_subgroups);
++
++   bool has_divergent_wait = false;
++   nir_foreach_block(block, impl) {
++      if (!block->divergent)
++         continue;
++
++      nir_foreach_instr(instr, block)
++         has_divergent_wait |= is_wait(instr);
++   }
++
++   if (!has_divergent_wait)
++      return progress;
++
++   struct wait_hoist_state state = {
++      .impl = impl,
++      .b = nir_builder_create(impl),
++      .divergent_ifs = _mesa_pointer_set_create(NULL),
++      .divergent_loops = _mesa_pointer_set_create(NULL),
++      .shared_loops = _mesa_pointer_set_create(NULL),
++   };
++
++   collect_divergent_nodes(&state, &impl->body);
++
++   nir_foreach_block_safe(block, impl)
++      nir_lower_phis_to_regs_block(block, true);
++
++   lift_waits(&state, &impl->body, false);
++
++   _mesa_set_destroy(state.divergent_ifs, NULL);
++   _mesa_set_destroy(state.divergent_loops, NULL);
++   _mesa_set_destroy(state.shared_loops, NULL);
++
++   nir_progress(true, impl, nir_metadata_none);
++   nir_rematerialize_derefs_in_use_blocks_impl(impl);
++   while (rematerialize_misplaced(impl))
++      ;
++   nir_repair_ssa_impl(impl);
++   nir_lower_reg_intrinsics_to_ssa_impl(impl);
++
++   return true;
++}
++
+ /**
+  * Emulates Xe2+ active thread barriers on Gfx125 and below. This is comparable
+  * to IGC's DivergentBarrierPass, except its more compact and efficient.
+@@ -235,6 +680,9 @@ brw_nir_lower_active_thread_barriers(nir_shader *nir,
+    if (nir_static_workgroup_size(nir) <= nir->info.min_subgroup_size)
+       return false;
+ 
++   if (devinfo->ver == 12)
++      return hoist_waits(nir);
++
+    nir_divergence_analysis_impl(state.impl, nir_divergence_across_subgroups);
+ 
+    if (!lower_active_thread_barriers_counters(&state))

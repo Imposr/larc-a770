@@ -1,0 +1,154 @@
+#!/bin/bash
+# larc-a770: runs larc (larp, native for Linux) on Intel Arc A-series cards with a patched Vulkan driver.
+#
+#   ./larc-a770 setup [--larp-on-arc DIR]   check this PC, take over your larc settings, collect the shader files
+#   ./larc-a770 prepare [THREADS]           make all shaders ahead (the first time takes long)
+#   ./larc-a770 status                      what is running and how far the preparation is
+#   ./larc-a770 play                        start the game
+#   ./larc-a770 stop                        close the game or pause the preparation
+#
+# Nothing is installed, and no root is needed. larc itself, its settings and its saves are only read. Everything this
+# script writes is in its own folder: driver/icd.json, settings.env, shaders/, logs/ and state/ (caches and saves).
+# Other places: LARC=<larc's app folder> (default ~/Games/larc-linux/app), GAME=<the game folder> (default: larc's).
+set -u
+HERE=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)
+ME=${LARC_A770_USER_HOME:-$HOME}; LARC=${LARC:-$ME/Games/larc-linux/app}
+S=$HERE/state; C=$S/.local/state/nativ64-launcher/larp-cache; LIST=$C/pipelines/created-pipelines.bin
+DRIVER=$HERE/driver/libvulkan_intel.so; ICD=$HERE/driver/icd.json; LOG=$HERE/logs
+say() { printf '%s\n' "$*"; }
+die() { printf 'larc-a770: %s\n' "$*" >&2; exit 1; }
+
+game_dir() {
+  local g=${GAME:-}
+  [ -n "$g" ] || g=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("game_dir", ""))' "$ME/.config/larc/launcher.json" 2>/dev/null)
+  [ -n "$g" ] || die "no game folder: choose it in larc once, or start with GAME=/path/to/the/game"
+  [ -n "$(find "$g" -maxdepth 1 -iname MicrosoftGame.config -print -quit 2>/dev/null)" ] || die "$g is not the game folder (no MicrosoftGame.config)"
+  printf '%s' "$g"
+}
+
+# the engine processes started by this script: "PID prepare" or "PID play"
+running() {
+  local p
+  for p in $(pgrep -x nativ64-run); do
+    tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qxF "HOME=$S" || continue
+    if tr '\0' ' ' < "/proc/$p/cmdline" | grep -q -- '--prepare'; then echo "$p prepare"; else echo "$p play"; fi
+  done
+}
+
+load_env() {
+  [ -f "$HERE/settings.env" ] && [ -f "$ICD" ] || die "run ./larc-a770 setup first"
+  local l v; G=$(game_dir) || exit 1; v=$LARC/lib/vkd3d/prefix-player/lib
+  while IFS= read -r l; do case "$l" in ''|'#'*) ;; *=*) export "$l" ;; esac; done < "$HERE/settings.env"
+  mkdir -p "$C/mesa-cache" "$LOG"
+  unset XDG_STATE_HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME
+  export HOME=$S VK_DRIVER_FILES=$ICD VK_ICD_FILENAMES=$ICD MESA_SHADER_CACHE_DIR=$C/mesa-cache MESA_SHADER_CACHE_MAX_SIZE=16G
+  export NATIV64_RUN=$LARC/nativ64/target/larp/release/nativ64-run NATIV64_VKD3D_ROOT=$LARC/lib/vkd3d NATIV64_GAME_DIR=$G NATIV64_D3D12=larp
+  export LARP_SHADER_REPLACE=$HERE/shaders LARP_DXCOMPILER=$LARC/lib/dxc/libdxcompiler.so LARP_FSR4_LIBRARY=$LARC/lib/fsr4/liblarp_fsr4.so
+  export LD_PRELOAD="$v/libvkd3d-proton-d3d12core.so $v/libvkd3d-proton-d3d12.so"
+  cd "$G" || exit 1
+}
+
+setup() {
+  local loa="" card ids lib missing env x f
+  while [ $# -gt 0 ]; do case "$1" in --larp-on-arc) [ $# -gt 1 ] || die "--larp-on-arc needs a folder"; loa=$2; shift 2 ;; *) die "unknown option $1" ;; esac; done
+  ids=$(cat /sys/class/drm/renderD*/device/{vendor,device} 2>/dev/null | tr '\n' ' ')
+  card=$(lspci -nn 2>/dev/null | grep -iE '\[8086:(56[0-9a-f]{2}|4f8[0-9a-f])\]' | head -1 | sed 's/^[^ ]* //')
+  [ -n "$card" ] && say "card:    $card" || say "card:    no Arc A-series card found ($ids); the patches are only for those"
+  [ -f "$DRIVER" ] || die "driver/libvulkan_intel.so is missing: take it from the release archive or run ./build-driver.sh"
+  missing=$(ldd "$DRIVER" 2>&1 | grep -E 'not found' | sed 's/^[[:space:]]*//' | sort -u)
+  [ -z "$missing" ] || die "the ready-made driver does not fit this system, run ./build-driver.sh instead. Missing: $missing"
+  printf '{ "ICD": { "api_version": "1.4.363", "library_path": "%s" }, "file_format_version": "1.0.1" }\n' "$DRIVER" > "$ICD"
+  say "driver:  $DRIVER"
+  [ -x "$LARC/nativ64/target/larp/release/nativ64-run" ] || die "larc is not in $LARC: start larc once so that it unpacks itself, or set LARC="
+  x=$(sed -n 's/^version: //p' "$LARC/PAYLOAD-ID" 2>/dev/null | head -1); say "larc:    ${x:-unknown version} in $LARC"
+  [ "$x" = 1.6.0 ] || say "         only larc 1.6.0 was tested"
+  f=$(game_dir) || exit 1; say "game:    $f"
+  if [ ! -f "$HERE/settings.env" ]; then
+    env=$(ls -t "$ME"/.local/state/nativ64-launcher/victory-world-*/run.env 2>/dev/null | head -1)
+    { say "# Settings for the engine, one NAME=value per line. Delete this file and run setup again for a fresh start."
+      say "# Doubles in software: A-series cards have none, and two water shaders need them."; say "fp64_workaround_enabled=true"
+      say "# This shader needs more spill memory than the card allows. Without this line every start tries it again for a minute."; say "LARP_SKIP_PIPELINES=12b0005a30bc18a9"
+      if [ -n "$env" ]; then
+        say "# Your own settings, as larc used them at its last start."
+        grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$env" | grep -vE '^(LD_PRELOAD|HOME|NATIV64_RUN|NATIV64_D3D12|NATIV64_TIMEOUT|MESA_SHADER_CACHE_[A-Z_]*|VK_DRIVER_FILES|VK_ICD_FILENAMES|LARP_SHADER_REPLACE|XDG_[A-Z_]*)='
+      else
+        say "# Defaults, because larc has not tried to start the game yet."
+        x=$(sed -nE 's/.*\[Arc (A[0-9]+M?).*/\1/p' <<< "$card"); sed "/^#/d; s/^NATIV64_GPU=.*/NATIV64_GPU=${x:-DG2}/" "$HERE/settings.default.env"; x=$(ls -d "$LARC"/../xess/sdk-* 2>/dev/null | tail -1); [ -z "$x" ] || say "LARC_XESS_DIR=$(readlink -f "$x")"
+      fi; } > "$HERE/settings.env"
+    say "options: settings.env written${env:+, from your last start in larc}"
+  else say "options: settings.env kept"; fi
+  x=$LARC/nativ64/target/shader-replace
+  if [ -n "$loa" ]; then
+    for f in "$loa" "$loa/shader-replace" "$loa/larp-intel-arc/shader-replace"; do ls "$f"/*.compute.dxil >/dev/null 2>&1 && { lib=$f; break; }; done
+    [ -n "${lib:-}" ] || die "no compiled shaders (shader-replace/*.compute.dxil) in $loa"
+    rm -rf "$HERE/shaders"; mkdir -p "$HERE/shaders/intel"
+    cp "$lib"/*.dxil "$lib"/*.views "$lib"/*.interface "$HERE/shaders/"; cp -r "$x/intel/." "$HERE/shaders/intel/"
+    # larc's own forms of these four ask for waves of 32 lanes, which A-series cards have too few registers for
+    for f in 002e93a6cc2aa355 0e64f14fae060d04 96ccb14ef981fd85 dbdbf36298727135; do rm -f "$HERE/shaders/intel/$f".* "$HERE/shaders/intel/heap-2097152/$f".*; done
+    say "shaders: $(ls "$HERE"/shaders/*.dxil | wc -l) from Larp On Arc, made for A-series cards"
+  elif [ ! -d "$HERE/shaders" ]; then
+    cp -r "$x" "$HERE/shaders"; say "shaders: larc's own. They were not tested on A-series cards; better: ./larc-a770 setup --larp-on-arc DIR (see README)"
+  else say "shaders: $(ls "$HERE"/shaders/*.dxil | wc -l) files kept"; fi
+  say "Next: ./larc-a770 prepare"
+}
+
+progress() {
+  local l; l=$(grep -aE '^prepare: (shaders|pipelines) ' "$LOG/prepare.log" 2>/dev/null | tail -1 | sed 's/^prepare: //')
+  printf '%s' "${l:-reading the game files}"
+}
+
+# one round of larc's own preparation, with its progress on one line
+prepare_round() {
+  local mem; mem=$(awk '/MemTotal/ {printf "%d", $2 / 1048576 * 0.65}' /proc/meminfo)
+  local -a scope=(); systemd-run --user --scope --quiet true 2>/dev/null && scope=(systemd-run --user --scope --quiet -p "MemoryMax=${mem}G")
+  ( load_env; exec setsid "${scope[@]}" nice -n 10 "$NATIV64_RUN" --prepare --jobs "$1" > "$LOG/prepare.log" 2>&1 < /dev/null ) &
+  local job=$!; trap 'echo; say "pausing, the shaders in hand are finished first"; stop_all; exit 0' INT TERM
+  while kill -0 $job 2>/dev/null; do printf '\r\033[K%s' "$(progress)"; sleep 2; done
+  wait $job; local r=$?; trap - INT TERM; printf '\r\033[K%s\n' "$(grep -a '^prepare: end' "$LOG/prepare.log" | tail -1 | cut -c10-230)"
+  return $r
+}
+
+# The game names its shaders only when it runs: start it for a moment on an invisible screen, without sound.
+make_list() {
+  command -v gamescope >/dev/null || { say "gamescope is not installed. Start ./larc-a770 play once, wait until its title screen counts the shaders, stop it, then prepare again."; return 1; }
+  say "asking the game for its shader list (about a minute, no window, no sound)"
+  NATIV64_AUDIO=null setsid gamescope --backend headless -W 1920 -H 1080 -w 1920 -h 1080 -r 60 -- "$HERE/larc-a770" _engine > "$LOG/list.log" 2>&1 < /dev/null &
+  local i size=0 same=0 now
+  for i in $(seq 200); do
+    sleep 3; now=$(stat -c %s "$LIST" 2>/dev/null || echo 0)
+    if [ "$now" -gt 0 ] && [ "$now" = "$size" ]; then same=$((same + 1)); else same=0; fi; size=$now
+    [ $same -ge 6 ] && break; [ -n "$(running)" ] || [ "$i" -lt 8 ] || break
+  done
+  stop_all > /dev/null; sleep 2; [ -s "$LIST" ] || { say "the game wrote no list, see logs/list.log"; return 1; }
+}
+
+prepare() {
+  [ -z "$(running)" ] || die "something is running already: ./larc-a770 status"
+  local n=${1:-$(nproc)}; [ $# -gt 0 ] || [ "$n" -le 2 ] || n=$((n - 1))
+  ( load_env ) || exit 1
+  prepare_round "$n" || die "the preparation failed, see logs/prepare.log"
+  if [ ! -s "$LIST" ]; then make_list || exit 1; prepare_round "$n" || die "the preparation failed, see logs/prepare.log"; fi
+  say "Next: ./larc-a770 play   (the first world load makes about 23,000 more shaders, once)"
+}
+
+stop_all() {
+  local p kind i n=0
+  while read -r p kind; do
+    [ -n "$p" ] || continue; n=1; kill -TERM "$p" 2>/dev/null
+    for i in $(seq $([ "$kind" = play ] && echo 30 || echo 180)); do [ -e "/proc/$p" ] || break; sleep 1; done
+    if [ -e "/proc/$p" ] && [ "$kind" = play ]; then kill -KILL "$p" 2>/dev/null; fi
+    say "$kind: stopped"
+  done < <(running)
+  [ $n = 1 ] || say "nothing is running"
+}
+
+case "${1:-}" in
+  setup) shift; setup "$@" ;;
+  prepare) shift; prepare "$@" ;;
+  status) r=$(running); say "${r:-nothing is running}"; [ ! -f "$LOG/prepare.log" ] || say "last preparation: $(progress)" ;;
+  play) [ -z "$(running)" ] || die "something is running already: ./larc-a770 status"
+    ( load_env ) || exit 1; l=$LOG/play-$(date +%Y%m%d-%H%M%S).log; setsid -f "$HERE/larc-a770" _engine > "$l" 2>&1 < /dev/null; say "starting, log: $l"; say "close it with Super+Q or your desktop's close key, or with ./larc-a770 stop" ;;
+  stop) stop_all ;;
+  _engine) load_env; export NATIV64_MEMORY_MAX=${NATIV64_MEMORY_MAX:-$(awk '/MemTotal/ {printf "%d", $2 / 1048576 * 0.8}' /proc/meminfo)G}; exec "$LARC/scripts/run-title.sh" ;;
+  *) sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//' ;;
+esac

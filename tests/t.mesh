@@ -1,0 +1,9 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(set=0,binding=0,std430) readonly buffer B { vec4 d[]; };
+layout(local_size_x=1) in; layout(triangles, max_vertices=96, max_primitives=32) out;
+layout(push_constant) uniform P { uint tris; };
+layout(location=0) out vec4 a[]; layout(location=1) out float id[]; layout(location=2) out vec4 s[]; layout(location=3) flat out int fl[]; layout(location=4) out float bits[];
+void main() { uint base = gl_WorkGroupID.x * 32; uint n = min(32u, tris - base); SetMeshOutputsEXT(n * 3, n);
+ for (uint k = 0; k < n * 3; k++) { int i = int(base * 3 + k); gl_MeshVerticesEXT[k].gl_Position = d[2*i]; a[k] = d[2*i+1]; id[k] = float(i); s[k] = d[2*i+1]; fl[k] = i; bits[k] = d[2*i+1].x; }
+ for (uint p = 0; p < n; p++) gl_PrimitiveTriangleIndicesEXT[p] = uvec3(p*3, p*3+1, p*3+2); }
