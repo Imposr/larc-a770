@@ -2,6 +2,7 @@ driver/
 build/
 state/
 shaders/
+xmx/
 logs/
 settings.env
 dist/

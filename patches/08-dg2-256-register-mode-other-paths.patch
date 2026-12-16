@@ -1,0 +1,68 @@
+Generated-by: LLM
+
+diff --git a/src/intel/vulkan/genX_blorp_exec.c b/src/intel/vulkan/genX_blorp_exec.c
+index 2f537fd..0bd9e42 100644
+--- a/src/intel/vulkan/genX_blorp_exec.c
++++ b/src/intel/vulkan/genX_blorp_exec.c
+@@ -469,6 +469,7 @@ blorp_exec_on_compute(struct blorp_batch *batch,
+    struct anv_cmd_buffer *cmd_buffer = batch->driver_batch;
+    assert(cmd_buffer->queue_family->queueFlags & VK_QUEUE_COMPUTE_BIT);
+ 
++   genX(cmd_buffer_set_large_grf)(cmd_buffer, false);
+    genX(flush_pipeline_select_gpgpu)(cmd_buffer, false);
+ 
+    /* Apply any outstanding flushes in case pipeline select haven't. */
+diff --git a/src/intel/vulkan/genX_cmd_dgc.c b/src/intel/vulkan/genX_cmd_dgc.c
+index b4bb2b9..4181550 100644
+--- a/src/intel/vulkan/genX_cmd_dgc.c
++++ b/src/intel/vulkan/genX_cmd_dgc.c
+@@ -873,6 +873,7 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
+    case VK_PIPELINE_BIND_POINT_COMPUTE: {
+       struct anv_cmd_compute_state *comp_state = &cmd_buffer->state.compute;
+ 
++      genX(cmd_buffer_set_large_grf)(cmd_buffer, false);
+       genX(flush_pipeline_select_gpgpu)(cmd_buffer, false);
+ 
+       if (pGeneratedCommandsInfo->sequenceCountAddress != 0) {
+@@ -977,6 +978,12 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
+       }
+ #endif
+ 
++      if (indirect_set == NULL) {
++         const struct brw_cs_prog_data *cs_prog_data =
++            (const struct brw_cs_prog_data *)comp_state->shader->prog_data;
++         genX(cmd_buffer_set_large_grf)(cmd_buffer, cs_prog_data->large_grf);
++      }
++
+       /* Jump into the process buffer */
+       struct anv_address cmd_addr =
+          anv_address_from_u64(pGeneratedCommandsInfo->preprocessAddress);
+@@ -998,6 +1005,8 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
+          *return_addr_loc = anv_address_physical(return_addr);
+       }
+ 
++      genX(cmd_buffer_set_large_grf)(cmd_buffer, false);
++
+       if (pGeneratedCommandsInfo->sequenceCountAddress != 0)
+          mi_goto_target(&b, &t);
+ 
+@@ -1017,6 +1026,7 @@ void genX(CmdExecuteGeneratedCommandsEXT)(
+       struct anv_cmd_ray_tracing_state *rt_state = &cmd_buffer->state.rt;
+       struct anv_bind_point_state *bind_state = rt_state->base;
+ 
++      genX(cmd_buffer_set_large_grf)(cmd_buffer, false);
+       genX(flush_pipeline_select_gpgpu)(cmd_buffer, false);
+ 
+       genX(flush_binding_mode)(cmd_buffer, bind_state, ANV_RT_STAGE_BITS);
+diff --git a/src/intel/vulkan/genX_simple_shader.c b/src/intel/vulkan/genX_simple_shader.c
+index ec762ba..29f4e4f 100644
+--- a/src/intel/vulkan/genX_simple_shader.c
++++ b/src/intel/vulkan/genX_simple_shader.c
+@@ -404,6 +404,7 @@ genX(emit_simpler_shader_init_compute)(struct anv_simple_shader *state)
+    const struct brw_cs_prog_data *prog_data =
+       (const struct brw_cs_prog_data *) cs_bin->prog_data;
+    if (state->cmd_buffer != NULL) {
++      genX(cmd_buffer_set_large_grf)(state->cmd_buffer, false);
+       genX(cmd_buffer_ensure_cfe_state)(state->cmd_buffer,
+                                         prog_data->base.total_scratch);
+    } else {

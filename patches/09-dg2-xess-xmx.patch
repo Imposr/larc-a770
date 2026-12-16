@@ -1,0 +1,1738 @@
+Generated-by: LLM
+
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+index 61729cc..6df5a99 100644
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -31,6 +31,7 @@
+ 
+ #include "anv_private.h"
+ #include "anv_measure.h"
++#include "anv_xess.h"
+ #include "anv_shader.h"
+ #include "anv_slab_bo.h"
+ #include "util/u_debug.h"
+@@ -1374,6 +1375,7 @@ VkResult anv_CreateDevice(
+ 
+    simple_mtx_init(&device->accel_struct_build.mutex, mtx_plain);
+    simple_mtx_init(&device->fp64_mutex, mtx_plain);
++   simple_mtx_init(&device->xess_mutex, mtx_plain);
+ 
+    *pDevice = anv_device_to_handle(device);
+ 
+@@ -1518,6 +1520,8 @@ void anv_DestroyDevice(
+ 
+    anv_device_finish_internal_kernels(device);
+ 
++   anv_xess_device_finish(device);
++
+    anv_device_finish_shader_dump(device);
+ 
+    anv_device_finish_descriptors_view(device);
+@@ -1612,6 +1616,7 @@ void anv_DestroyDevice(
+ 
+    simple_mtx_destroy(&device->accel_struct_build.mutex);
+    simple_mtx_destroy(&device->fp64_mutex);
++   simple_mtx_destroy(&device->xess_mutex);
+ 
+    ralloc_free(device->fp64_nir);
+ 
+diff --git a/src/intel/vulkan/anv_instance.c b/src/intel/vulkan/anv_instance.c
+index c623279..d20b7c6 100644
+--- a/src/intel/vulkan/anv_instance.c
++++ b/src/intel/vulkan/anv_instance.c
+@@ -3,6 +3,7 @@
+  */
+ 
+ #include "anv_private.h"
++#include "anv_xess.h"
+ #include "anv_api_version.h"
+ 
+ static const struct debug_control debug_control[] = {
+@@ -160,6 +161,9 @@ PFN_vkVoidFunction anv_GetInstanceProcAddr(
+     const char*                                 pName)
+ {
+    ANV_FROM_HANDLE(anv_instance, instance, _instance);
++   PFN_vkVoidFunction xess = anv_xess_get_proc_addr(pName);
++   if (instance && xess)
++      return xess;
+    return vk_instance_get_proc_addr(instance ? &instance->vk : NULL,
+                                     &anv_instance_entrypoints,
+                                     pName);
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index 98ee2b2..5dc427a 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1268,9 +1268,14 @@ struct anv_shader_workaround {
+    bool force_xe2_simd32_cs:1;
+ };
+ 
++struct anv_xess;
++struct anv_xess_kernel;
++
+ struct anv_shader {
+    struct vk_shader vk;
+ 
++   const struct anv_xess_kernel *xess;
++
+    /**
+     * Code of the shader on the host
+     *
+@@ -2641,6 +2646,9 @@ struct anv_device_fault_state {
+ struct anv_device {
+     struct vk_device                            vk;
+ 
++    simple_mtx_t                                xess_mutex;
++    struct anv_xess *                           xess;
++
+     struct anv_physical_device *                physical;
+     const struct intel_device_info *            info;
+     const struct anv_kmd_backend *              kmd_backend;
+@@ -4710,6 +4718,12 @@ struct anv_cmd_compute_state {
+    uint8_t np_z_async_throttle_settings;
+ 
+    bool large_grf;
++
++   struct {
++      struct anv_state surfaces;
++      uint32_t surface_count;
++      struct anv_state sampler;
++   } xess;
+ };
+ 
+ struct anv_cmd_ray_tracing_state {
+diff --git a/src/intel/vulkan/anv_shader.c b/src/intel/vulkan/anv_shader.c
+index 2357201..9964a2d 100644
+--- a/src/intel/vulkan/anv_shader.c
++++ b/src/intel/vulkan/anv_shader.c
+@@ -237,6 +237,9 @@ anv_shader_serialize(struct vk_device *device,
+    struct anv_shader *shader =
+       container_of(vk_shader, struct anv_shader, vk);
+ 
++   if (shader->xess)
++      return false;
++
+    blob_write_uint32(blob, vk_shader->stage);
+ 
+    blob_write_uint32(blob, shader->prog_data->program_size);
+@@ -846,6 +849,7 @@ anv_shader_create(struct anv_device *device,
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    simple_mtx_init(&shader->replay_mutex, mtx_plain);
++   shader->xess = shader_data->xess;
+ 
+    VkResult result;
+    if (shader_data->bind_map.embedded_sampler_count > 0) {
+diff --git a/src/intel/vulkan/anv_shader.h b/src/intel/vulkan/anv_shader.h
+index 7c8b451..ab2e6c3 100644
+--- a/src/intel/vulkan/anv_shader.h
++++ b/src/intel/vulkan/anv_shader.h
+@@ -122,6 +122,8 @@ struct anv_shader_data {
+    const unsigned *code;
+ 
+    debug_archiver *archiver;
++
++   const struct anv_xess_kernel *xess;
+ };
+ 
+ VkResult anv_shader_create(struct anv_device *device,
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index bb50e11..db4d014 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -5,6 +5,7 @@
+ #include "anv_private.h"
+ #include "anv_nir.h"
+ #include "anv_shader.h"
++#include "anv_xess.h"
+ 
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+@@ -2480,7 +2481,14 @@ anv_shader_compile(struct vk_device *vk_device,
+ 
+       shader_data->prog_data.base.source_hash = shader_data->source_hash;
+ 
+-      if (intel_use_jay(devinfo, nir)) {
++      const struct anv_xess_kernel *xess =
++         shader_data->info->stage == MESA_SHADER_COMPUTE ?
++         anv_xess_kernel_for_nir(device, nir) : NULL;
++
++      if (xess != NULL) {
++         if (!anv_xess_fill_shader(xess, shader_data))
++            params.error_str = ralloc_strdup(mem_ctx, "XeSS kernel not available");
++      } else if (intel_use_jay(devinfo, nir)) {
+          struct jay_shader_bin *bin =
+             anv_shader_compile_jay(devinfo, mem_ctx, nir, &params, shader_data);
+ 
+diff --git a/src/intel/vulkan/anv_xess.c b/src/intel/vulkan/anv_xess.c
+new file mode 100644
+index 0000000..ee9240a
+--- /dev/null
++++ b/src/intel/vulkan/anv_xess.c
+@@ -0,0 +1,830 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "anv_private.h"
++#include "anv_shader.h"
++#include "anv_xess.h"
++
++#include "nir/nir_builder.h"
++#include "util/os_misc.h"
++#include "util/os_time.h"
++#include "util/u_queue.h"
++#include "vk_common_entrypoints.h"
++#include "vk_shader_module.h"
++
++#define STYPE_PROPERTIES 0x303268d1u
++#define STYPE_KERNEL     0x303268d0u
++
++#define PAYLOAD_BO_SIZE (512 * 1024)
++#define MAX_KERNELS 1024
++#define COMPILE_TIMEOUT_US (180ll * 1000 * 1000)
++
++struct xess_base {
++   uint32_t sType;
++   struct xess_base *pNext;
++};
++
++struct xess_properties {
++   uint32_t sType;
++   void *pNext;
++   uint32_t supported;
++   uint32_t xmx;
++   uint32_t model;
++   uint32_t simd16;
++   uint32_t reserved;
++};
++
++struct xess_kernel_info {
++   uint32_t sType;
++   const void *pNext;
++   const char *options;
++   const void *internal;
++};
++
++struct anv_xess {
++   struct util_queue queue;
++   struct anv_xess_kernel *kernels[MAX_KERNELS];
++   uint32_t kernel_count;
++
++   struct anv_bo *payload_bo;
++   uint32_t payload_used;
++
++   char *compiler;
++   char *ocloc;
++   char *cache;
++   uint32_t toolchain;
++};
++
++static bool
++find_ocloc(const char *compiler, char *path, size_t size)
++{
++   char dir[PATH_MAX];
++   snprintf(dir, sizeof(dir), "%s/neo/bin", compiler);
++
++   DIR *d = opendir(dir);
++   if (!d)
++      return false;
++
++   bool found = false;
++   struct dirent *e;
++   while (!found && (e = readdir(d))) {
++      if (strncmp(e->d_name, "ocloc", 5) != 0)
++         continue;
++      snprintf(path, size, "%s/%s", dir, e->d_name);
++      found = access(path, X_OK) == 0;
++   }
++   closedir(d);
++   return found;
++}
++
++bool
++anv_xess_available(const struct anv_physical_device *pdevice)
++{
++   const char *compiler = os_get_option("ANV_XESS_COMPILER");
++   const char *cache = os_get_option("ANV_XESS_CACHE");
++   char path[PATH_MAX];
++
++   return intel_device_info_is_dg2(&pdevice->info) &&
++          compiler && compiler[0] == '/' &&
++          cache && cache[0] == '/' &&
++          find_ocloc(compiler, path, sizeof(path));
++}
++
++static uint64_t
++fnv64(uint64_t h, const void *data, size_t size)
++{
++   const uint8_t *p = data;
++   for (size_t i = 0; i < size; i++)
++      h = (h ^ p[i]) * 0x100000001b3ull;
++   return h;
++}
++
++static uint32_t
++toolchain_id(const char *compiler, const char *ocloc)
++{
++   uint64_t h = fnv64(0xcbf29ce484222325ull, strrchr(ocloc, '/'),
++                      strlen(strrchr(ocloc, '/')));
++   char dir[PATH_MAX];
++   snprintf(dir, sizeof(dir), "%s/igc/local/lib", compiler);
++
++   uint64_t names = 0;
++   DIR *d = opendir(dir);
++   struct dirent *e;
++   while (d && (e = readdir(d))) {
++      if (strncmp(e->d_name, "libigc.so", 9) == 0)
++         names += fnv64(0xcbf29ce484222325ull, e->d_name, strlen(e->d_name));
++   }
++   if (d)
++      closedir(d);
++
++   h = fnv64(h, &names, sizeof(names));
++   return (uint32_t)(h ^ (h >> 32));
++}
++
++static struct anv_xess *
++get_xess_locked(struct anv_device *device)
++{
++   if (device->xess)
++      return device->xess;
++
++   char ocloc[PATH_MAX];
++   const char *compiler = os_get_option("ANV_XESS_COMPILER");
++   const char *cache = os_get_option("ANV_XESS_CACHE");
++   if (!compiler || !cache || !find_ocloc(compiler, ocloc, sizeof(ocloc)))
++      return NULL;
++
++   struct anv_xess *xess = calloc(1, sizeof(*xess));
++   if (!xess)
++      return NULL;
++
++   VkResult result =
++      anv_device_alloc_bo(device, "xess payload", PAYLOAD_BO_SIZE,
++                          ANV_BO_ALLOC_32BIT_ADDRESS |
++                          ANV_BO_ALLOC_MAPPED |
++                          ANV_BO_ALLOC_HOST_COHERENT |
++                          ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE |
++                          ANV_BO_ALLOC_CAPTURE,
++                          0, &xess->payload_bo);
++   if (result != VK_SUCCESS) {
++      free(xess);
++      return NULL;
++   }
++
++   const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
++   if (!util_queue_init(&xess->queue, "xess", MAX_KERNELS,
++                        CLAMP(cpus - 2, 1, 8), 0, device)) {
++      anv_device_release_bo(device, xess->payload_bo);
++      free(xess);
++      return NULL;
++   }
++
++   xess->compiler = strdup(compiler);
++   xess->cache = strdup(cache);
++   xess->ocloc = strdup(ocloc);
++   xess->toolchain = toolchain_id(compiler, ocloc);
++   mkdir(cache, 0700);
++
++   device->xess = xess;
++   return xess;
++}
++
++static void *
++read_file(const char *path, size_t *size)
++{
++   FILE *f = fopen(path, "rb");
++   if (!f)
++      return NULL;
++
++   struct stat st;
++   void *data = NULL;
++   if (fstat(fileno(f), &st) == 0 && st.st_size > 0 &&
++       st.st_size < (64 << 20)) {
++      data = malloc(st.st_size);
++      if (data && fread(data, 1, st.st_size, f) != (size_t)st.st_size) {
++         free(data);
++         data = NULL;
++      }
++      *size = st.st_size;
++   }
++   fclose(f);
++   return data;
++}
++
++static bool
++write_file(const char *path, const void *data, size_t size)
++{
++   FILE *f = fopen(path, "wb");
++   if (!f)
++      return false;
++   const bool ok = fwrite(data, 1, size, f) == size;
++   return fclose(f) == 0 && ok;
++}
++
++static void
++compiler_options(const char *options, char *out, size_t size)
++{
++   size_t n = snprintf(out, size, "-vc-codegen");
++   const char *p = options;
++   while (*p) {
++      p += strspn(p, " \t\r\n");
++      const size_t len = strcspn(p, " \t\r\n");
++      if ((strncmp(p, "-doubleGRF", 10) == 0 || strncmp(p, "-ze-", 4) == 0) &&
++          n + len + 2 < size)
++         n += snprintf(out + n, size - n, " %.*s", (int)len, p);
++      p += len;
++   }
++}
++
++static bool
++run_compiler(const struct anv_device *device, const struct anv_xess *xess,
++             const char *dir, const char *options)
++{
++   char spv[PATH_MAX], log[PATH_MAX], id[16], rev[16], flags[1024];
++   char libs[2 * PATH_MAX + 64], home[PATH_MAX + 8], tmp[PATH_MAX + 8];
++   snprintf(spv, sizeof(spv), "%s/k.spv", dir);
++   snprintf(log, sizeof(log), "%s/log", dir);
++   snprintf(id, sizeof(id), "0x%04x", device->info->pci_device_id);
++   snprintf(rev, sizeof(rev), "%u", device->info->pci_revision_id);
++   snprintf(libs, sizeof(libs),
++            "LD_LIBRARY_PATH=%s/igc/local/lib:%s/neo/lib/x86_64-linux-gnu",
++            xess->compiler, xess->compiler);
++   snprintf(home, sizeof(home), "HOME=%s", dir);
++   snprintf(tmp, sizeof(tmp), "TMPDIR=%s", dir);
++   compiler_options(options, flags, sizeof(flags));
++
++   char *argv[] = {
++      xess->ocloc, "compile", "-spirv_input", "-file", spv,
++      "-device", id, "-revision_id", rev, "-out_dir", (char *)dir,
++      "-output", "k", "-options", flags, NULL,
++   };
++   char *envp[] = { libs, home, tmp, "PATH=/usr/bin:/bin", NULL };
++
++   posix_spawn_file_actions_t files;
++   posix_spawn_file_actions_init(&files);
++   posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
++   posix_spawn_file_actions_addopen(&files, 1, log,
++                                    O_WRONLY | O_CREAT | O_TRUNC, 0600);
++   posix_spawn_file_actions_adddup2(&files, 1, 2);
++
++   posix_spawnattr_t attr;
++   posix_spawnattr_init(&attr);
++   sigset_t none, all;
++   sigemptyset(&none);
++   sigfillset(&all);
++   posix_spawnattr_setsigmask(&attr, &none);
++   posix_spawnattr_setsigdefault(&attr, &all);
++   posix_spawnattr_setpgroup(&attr, 0);
++   posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK |
++                                   POSIX_SPAWN_SETSIGDEF |
++                                   POSIX_SPAWN_SETPGROUP);
++
++   pid_t pid;
++   const int err = posix_spawn(&pid, xess->ocloc, &files, &attr, argv, envp);
++   posix_spawn_file_actions_destroy(&files);
++   posix_spawnattr_destroy(&attr);
++   if (err)
++      return false;
++
++   const int64_t start = os_time_get();
++   int status;
++   while (true) {
++      const pid_t r = waitpid(pid, &status, WNOHANG);
++      if (r == pid || (r < 0 && errno != EINTR))
++         return true;
++      if (os_time_get() - start > COMPILE_TIMEOUT_US) {
++         kill(-pid, SIGKILL);
++         waitpid(pid, &status, 0);
++         return false;
++      }
++      os_time_sleep(2000);
++   }
++}
++
++static void *
++read_zebin(const char *dir, size_t *size)
++{
++   DIR *d = opendir(dir);
++   if (!d)
++      return NULL;
++
++   void *data = NULL;
++   struct dirent *e;
++   while (!data && (e = readdir(d))) {
++      const size_t len = strlen(e->d_name);
++      if (strncmp(e->d_name, "k_", 2) == 0 && len > 4 &&
++          strcmp(e->d_name + len - 4, ".bin") == 0) {
++         char path[PATH_MAX];
++         snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
++         data = read_file(path, size);
++      }
++   }
++   closedir(d);
++   return data;
++}
++
++static void
++remove_dir(const char *dir)
++{
++   DIR *d = opendir(dir);
++   struct dirent *e;
++   while (d && (e = readdir(d))) {
++      char path[PATH_MAX];
++      snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
++      if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0)
++         unlink(path);
++   }
++   if (d)
++      closedir(d);
++   rmdir(dir);
++}
++
++static uint8_t *
++compile_kernel(struct anv_device *device, const struct anv_xess *xess,
++               const struct anv_xess_kernel *kernel, const char *path,
++               size_t *size)
++{
++   char dir[PATH_MAX], spv[PATH_MAX + 8], tmp[PATH_MAX + 32], err[256] = "";
++   snprintf(dir, sizeof(dir), "%s/build-%016" PRIx64 "-%d", xess->cache,
++            kernel->hash, (int)getpid());
++   snprintf(spv, sizeof(spv), "%s/k.spv", dir);
++
++   uint8_t *packed = NULL;
++   if (mkdir(dir, 0700) == 0 || errno == EEXIST) {
++      size_t zebin_size = 0;
++      void *zebin = NULL;
++      if (write_file(spv, kernel->spirv, kernel->spirv_size) &&
++          run_compiler(device, xess, dir, kernel->options))
++         zebin = read_zebin(dir, &zebin_size);
++
++      if (zebin) {
++         uint64_t lws[3];
++         anv_cm_opt_lws((const uint8_t *)kernel->options,
++                        strlen(kernel->options), lws);
++         packed = anv_cm_pack(zebin, zebin_size, lws,
++                              device->info->grf_size, size,
++                              err, sizeof(err));
++         free(zebin);
++      } else {
++         snprintf(err, sizeof(err), "the compiler gave no program");
++      }
++   } else {
++      snprintf(err, sizeof(err), "no folder for the compiler");
++   }
++
++   if (packed) {
++      snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
++      if (write_file(tmp, packed, *size))
++         rename(tmp, path);
++      remove_dir(dir);
++   } else {
++      fprintf(stderr, "anv: XeSS kernel %016" PRIx64 ": %s (%s)\n",
++              kernel->hash, err, dir);
++   }
++   return packed;
++}
++
++static bool
++header_ok(const struct anv_device *device, const struct cmk_header *h,
++          size_t size)
++{
++   if (size < sizeof(*h) || memcmp(h->magic, "CMK2", 4) != 0 ||
++       h->code_size == 0 || h->code_size != size - sizeof(*h) ||
++       h->grf_count == 0 || h->grf_count > 256 ||
++       h->slm_size > intel_device_info_get_max_slm_size(device->info) ||
++       h->cross_size > sizeof(h->cross_data) || h->cross_size % 32 != 0 ||
++       h->nsurf > ANV_XESS_MAX_SURFACES)
++      return false;
++
++   uint64_t threads = 1;
++   for (unsigned i = 0; i < 3; i++) {
++      if (h->lws[i] == 0 || h->lws[i] > 64)
++         return false;
++      threads *= h->lws[i];
++   }
++   if (h->lws[0] > 32 || threads > 64)
++      return false;
++
++   if (h->per_thread_size != 0 &&
++       (h->per_thread_size < 6 || h->per_thread_size > 512 ||
++        h->per_thread_size % device->info->grf_size != 0))
++      return false;
++
++   for (uint32_t i = 0; i < h->nsurf; i++) {
++      if (h->bti[i] > 239)
++         return false;
++   }
++   return true;
++}
++
++static bool
++write_payload(struct anv_device *device, struct anv_xess *xess,
++              struct anv_xess_kernel *kernel)
++{
++   const struct cmk_header *h = &kernel->header;
++   const uint32_t threads = h->lws[0] * h->lws[1] * h->lws[2];
++   const uint32_t size = h->cross_size + h->per_thread_size * threads;
++
++   kernel->payload_size = size;
++   if (size == 0)
++      return true;
++
++   const uint32_t offset =
++      p_atomic_add_return(&xess->payload_used, align(size, 64)) -
++      align(size, 64);
++   if (offset + size > PAYLOAD_BO_SIZE)
++      return false;
++
++   char *map = (char *)xess->payload_bo->map + offset;
++   memset(map, 0, align(size, 64));
++   memcpy(map, h->cross_data, h->cross_size);
++   for (uint32_t t = 0; h->per_thread_size && t < threads; t++) {
++      const uint16_t ids[3] = {
++         t % h->lws[0],
++         (t / h->lws[0]) % h->lws[1],
++         t / (h->lws[0] * h->lws[1]),
++      };
++      memcpy(map + h->cross_size + t * h->per_thread_size, ids, sizeof(ids));
++   }
++
++   kernel->payload_address = xess->payload_bo->offset + offset;
++   return true;
++}
++
++static void
++kernel_job(void *job, void *global, int thread)
++{
++   struct anv_xess_kernel *kernel = job;
++   struct anv_device *device = global;
++   struct anv_xess *xess = device->xess;
++
++   char path[PATH_MAX];
++   snprintf(path, sizeof(path), "%s/%016" PRIx64 "-%04x-%02x-%08x.bin",
++            xess->cache, kernel->hash, device->info->pci_device_id,
++            device->info->pci_revision_id, xess->toolchain);
++
++   size_t size = 0;
++   uint8_t *data = read_file(path, &size);
++   if (data && !header_ok(device, (const struct cmk_header *)data, size)) {
++      free(data);
++      data = NULL;
++   }
++   if (!data)
++      data = compile_kernel(device, xess, kernel, path, &size);
++
++   if (data && header_ok(device, (const struct cmk_header *)data, size)) {
++      memcpy(&kernel->header, data, sizeof(kernel->header));
++      kernel->code = malloc(kernel->header.code_size);
++      if (kernel->code) {
++         memcpy(kernel->code, data + sizeof(kernel->header),
++                kernel->header.code_size);
++         for (uint32_t i = 0; i < kernel->header.nsurf; i++)
++            kernel->max_bti = MAX2(kernel->max_bti, kernel->header.bti[i]);
++         kernel->has_sampler = kernel->header.barriers & 0x80000000u;
++         kernel->ok = write_payload(device, xess, kernel);
++      }
++   }
++   free(data);
++   free(kernel->spirv);
++   kernel->spirv = NULL;
++}
++
++static struct anv_xess_kernel *
++get_kernel(struct anv_device *device, const uint32_t *spirv, size_t size,
++           const char *options)
++{
++   uint64_t hash = fnv64(0xcbf29ce484222325ull, spirv, size);
++   hash = fnv64(hash, options, strlen(options));
++
++   struct anv_xess_kernel *kernel = NULL;
++   simple_mtx_lock(&device->xess_mutex);
++
++   struct anv_xess *xess = get_xess_locked(device);
++   for (uint32_t i = 0; xess && i < xess->kernel_count; i++) {
++      if (xess->kernels[i]->hash == hash) {
++         kernel = xess->kernels[i];
++         goto out;
++      }
++   }
++
++   if (!xess || xess->kernel_count == MAX_KERNELS)
++      goto out;
++
++   kernel = calloc(1, sizeof(*kernel));
++   if (!kernel)
++      goto out;
++
++   kernel->hash = hash;
++   kernel->id = xess->kernel_count + 1;
++   kernel->options = strdup(options);
++   kernel->spirv = malloc(size);
++   if (!kernel->options || !kernel->spirv) {
++      free(kernel->options);
++      free(kernel->spirv);
++      free(kernel);
++      kernel = NULL;
++      goto out;
++   }
++   memcpy(kernel->spirv, spirv, size);
++   kernel->spirv_size = size;
++
++   nir_builder b = nir_builder_init_simple_shader(
++      MESA_SHADER_COMPUTE,
++      &device->physical->compiler->nir_options[MESA_SHADER_COMPUTE],
++      "xess kernel");
++   b.shader->info.workgroup_size[0] = ANV_XESS_WORKGROUP_MAGIC;
++   b.shader->info.workgroup_size[1] = kernel->id;
++   b.shader->info.workgroup_size[2] = 1;
++   kernel->nir = b.shader;
++
++   util_queue_fence_init(&kernel->ready);
++   xess->kernels[xess->kernel_count++] = kernel;
++   util_queue_add_job(&xess->queue, kernel, &kernel->ready, kernel_job,
++                      NULL, 0);
++
++out:
++   simple_mtx_unlock(&device->xess_mutex);
++   return kernel;
++}
++
++const struct anv_xess_kernel *
++anv_xess_kernel_for_nir(struct anv_device *device, const nir_shader *nir)
++{
++   if (!device->xess ||
++       nir->info.workgroup_size[0] != ANV_XESS_WORKGROUP_MAGIC)
++      return NULL;
++
++   const uint32_t id = nir->info.workgroup_size[1];
++   simple_mtx_lock(&device->xess_mutex);
++   struct anv_xess_kernel *kernel =
++      id >= 1 && id <= device->xess->kernel_count ?
++      device->xess->kernels[id - 1] : NULL;
++   simple_mtx_unlock(&device->xess_mutex);
++
++   if (kernel)
++      util_queue_fence_wait(&kernel->ready);
++   return kernel;
++}
++
++bool
++anv_xess_fill_shader(const struct anv_xess_kernel *kernel,
++                     struct anv_shader_data *shader_data)
++{
++   if (!kernel->ok)
++      return false;
++
++   const struct cmk_header *h = &kernel->header;
++   struct brw_cs_prog_data *cs = &shader_data->prog_data.cs;
++   const uint64_t source_hash = cs->base.source_hash;
++
++   memset(cs, 0, sizeof(*cs));
++   cs->base.stage = MESA_SHADER_COMPUTE;
++   cs->base.source_hash = source_hash;
++   cs->base.program_size = h->code_size;
++   cs->base.grf_used = h->grf_count;
++   cs->base.total_shared = h->slm_size;
++   cs->local_size[0] = h->lws[0] * 32;
++   cs->local_size[1] = h->lws[1];
++   cs->local_size[2] = h->lws[2];
++   cs->prog_mask = 1 << 2;
++   cs->uses_barrier = (h->barriers & 0x7fffffffu) != 0;
++   cs->uses_systolic = true;
++   cs->large_grf = h->grf_count > 128;
++
++   memset(&shader_data->bind_map, 0, sizeof(shader_data->bind_map));
++   memset(&shader_data->push_desc_info, 0, sizeof(shader_data->push_desc_info));
++
++   shader_data->num_stats = 1;
++   memset(&shader_data->stats[0], 0, sizeof(shader_data->stats[0]));
++   shader_data->stats[0].dispatch_width = 32;
++   shader_data->code = kernel->code;
++   shader_data->xess = kernel;
++   return true;
++}
++
++struct anv_bo *
++anv_xess_payload_bo(struct anv_device *device)
++{
++   return device->xess->payload_bo;
++}
++
++void
++anv_xess_device_finish(struct anv_device *device)
++{
++   struct anv_xess *xess = device->xess;
++   if (!xess)
++      return;
++
++   util_queue_finish(&xess->queue);
++   util_queue_destroy(&xess->queue);
++   for (uint32_t i = 0; i < xess->kernel_count; i++) {
++      struct anv_xess_kernel *kernel = xess->kernels[i];
++      util_queue_fence_destroy(&kernel->ready);
++      ralloc_free(kernel->nir);
++      free(kernel->options);
++      free(kernel->spirv);
++      free(kernel->code);
++      free(kernel);
++   }
++   anv_device_release_bo(device, xess->payload_bo);
++   free(xess->compiler);
++   free(xess->ocloc);
++   free(xess->cache);
++   free(xess);
++   device->xess = NULL;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++anv_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
++                                 VkPhysicalDeviceProperties2 *pProperties)
++{
++   ANV_FROM_HANDLE(anv_physical_device, pdevice, physicalDevice);
++
++   vk_common_GetPhysicalDeviceProperties2(physicalDevice, pProperties);
++
++   for (struct xess_base *s = pProperties->pNext; s; s = s->pNext) {
++      if (s->sType != STYPE_PROPERTIES)
++         continue;
++
++      struct xess_properties *p = (struct xess_properties *)s;
++      const bool available = anv_xess_available(pdevice);
++      p->supported = available;
++      p->xmx = available;
++      p->model = available;
++      p->simd16 = 0;
++      p->reserved = 0;
++   }
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++anv_CreateShaderModule(VkDevice _device,
++                       const VkShaderModuleCreateInfo *pCreateInfo,
++                       const VkAllocationCallbacks *pAllocator,
++                       VkShaderModule *pShaderModule)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++
++   const struct xess_kernel_info *info = NULL;
++   for (const struct xess_base *s = pCreateInfo->pNext; s; s = s->pNext) {
++      if (s->sType == STYPE_KERNEL)
++         info = (const struct xess_kernel_info *)s;
++   }
++
++   if (!info || !anv_xess_available(device->physical))
++      return vk_common_CreateShaderModule(_device, pCreateInfo, pAllocator,
++                                          pShaderModule);
++
++   struct anv_xess_kernel *kernel =
++      get_kernel(device, pCreateInfo->pCode, pCreateInfo->codeSize,
++                 info->options ? info->options : "");
++   if (!kernel)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   struct vk_shader_module *module =
++      vk_alloc2(&device->vk.alloc, pAllocator, sizeof(*module), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!module)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   vk_object_base_init(&device->vk, &module->base,
++                       VK_OBJECT_TYPE_SHADER_MODULE);
++   module->nir = kernel->nir;
++   module->size = 0;
++   memset(module->hash, 0, sizeof(module->hash));
++   memcpy(module->hash, &kernel->hash, sizeof(kernel->hash));
++
++   *pShaderModule = vk_shader_module_to_handle(module);
++   return VK_SUCCESS;
++}
++
++static void
++fill_surface(struct anv_device *device, const VkWriteDescriptorSet *write,
++             void *state)
++{
++   const void *data = NULL;
++
++   switch (write->descriptorType) {
++   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
++      const VkDescriptorImageInfo *info = write->pImageInfo;
++      ANV_FROM_HANDLE(anv_image_view, view, info ? info->imageView : VK_NULL_HANDLE);
++      if (!view)
++         break;
++      if (write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
++         data = &view->planes[0].storage.state_data;
++      else if (info->imageLayout == VK_IMAGE_LAYOUT_GENERAL)
++         data = &view->planes[0].general_sampler.state_data;
++      else
++         data = &view->planes[0].optimal_sampler.state_data;
++      break;
++   }
++
++   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
++   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
++      ANV_FROM_HANDLE(anv_buffer_view, view,
++                      write->pTexelBufferView ? write->pTexelBufferView[0] :
++                                                VK_NULL_HANDLE);
++      if (view)
++         data = write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ?
++                (const void *)&view->storage.state_data :
++                (const void *)&view->general.state_data;
++      break;
++   }
++
++   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
++   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
++      const VkDescriptorBufferInfo *info = write->pBufferInfo;
++      ANV_FROM_HANDLE(anv_buffer, buffer, info ? info->buffer : VK_NULL_HANDLE);
++      if (!buffer)
++         break;
++      const bool uniform =
++         write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++      const uint64_t range =
++         vk_buffer_range(&buffer->vk, info->offset, info->range);
++      anv_fill_buffer_surface_state(
++         device, state,
++         anv_isl_format_for_descriptor_type(device, write->descriptorType),
++         ISL_SWIZZLE_IDENTITY,
++         anv_isl_usage_for_descriptor_type(write->descriptorType),
++         anv_address_add(buffer->address, info->offset),
++         uniform ? align64(range, ANV_UBO_ALIGNMENT) : range, 1);
++      return;
++   }
++
++   default:
++      break;
++   }
++
++   memcpy(state, data ? data : device->null_surface_state.map,
++          ANV_SURFACE_STATE_SIZE);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++anv_CmdPushXeSSDescriptorsINTEL(VkCommandBuffer commandBuffer,
++                                uint32_t count,
++                                const VkWriteDescriptorSet *writes)
++{
++   ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct anv_device *device = cmd_buffer->device;
++   struct anv_cmd_compute_state *compute = &cmd_buffer->state.compute;
++
++   uint32_t surfaces = 0;
++   const struct anv_sampler *sampler = NULL;
++   for (uint32_t i = 0; i < count; i++) {
++      if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
++         if (!sampler && writes[i].pImageInfo)
++            sampler = anv_sampler_from_handle(writes[i].pImageInfo->sampler);
++      } else {
++         surfaces++;
++      }
++   }
++   surfaces = MIN2(surfaces, ANV_XESS_MAX_SURFACES);
++
++   compute->xess.surface_count = 0;
++   compute->xess.sampler = ANV_STATE_NULL;
++   anv_cmd_buffer_dirty_descriptors(cmd_buffer, VK_SHADER_STAGE_COMPUTE_BIT,
++                                    "xess push");
++
++   if (surfaces > 0) {
++      struct anv_state state =
++         anv_cmd_buffer_alloc_surface_states(cmd_buffer, surfaces);
++      if (!state.map) {
++         anv_batch_set_error(&cmd_buffer->batch,
++                             VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return;
++      }
++
++      uint32_t s = 0;
++      for (uint32_t i = 0; i < count && s < surfaces; i++) {
++         if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER)
++            continue;
++         fill_surface(device, &writes[i],
++                      (char *)state.map + s * ANV_SURFACE_STATE_SIZE);
++         s++;
++      }
++      compute->xess.surfaces = state;
++      compute->xess.surface_count = surfaces;
++   }
++
++   if (sampler) {
++      struct anv_state state =
++         anv_cmd_buffer_alloc_dynamic_state(cmd_buffer, 16, 32);
++      if (state.map) {
++         memcpy(state.map, sampler->state.state[0], 16);
++         compute->xess.sampler = state;
++      }
++   }
++}
++
++PFN_vkVoidFunction
++anv_xess_get_proc_addr(const char *name)
++{
++   if (name && strcmp(name, "vkCmdPushXeSSDescriptorsINTEL") == 0)
++      return (PFN_vkVoidFunction)anv_CmdPushXeSSDescriptorsINTEL;
++   return NULL;
++}
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++anv_GetDeviceProcAddr(VkDevice _device, const char *pName)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++
++   if (pName && strcmp(pName, "vkCmdPushXeSSDescriptorsINTEL") == 0)
++      return anv_xess_available(device->physical) ?
++             anv_xess_get_proc_addr(pName) : NULL;
++   return vk_device_get_proc_addr(&device->vk, pName);
++}
+diff --git a/src/intel/vulkan/anv_xess.h b/src/intel/vulkan/anv_xess.h
+new file mode 100644
+index 0000000..0574d03
+--- /dev/null
++++ b/src/intel/vulkan/anv_xess.h
+@@ -0,0 +1,78 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef ANV_XESS_H
++#define ANV_XESS_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "anv_private.h"
++
++#define ANV_XESS_MAX_SURFACES 24
++#define ANV_XESS_WORKGROUP_MAGIC 0x5853
++
++struct cmk_header {
++   char magic[4];
++   uint32_t code_size;
++   uint32_t grf_count;
++   uint32_t slm_size;
++   uint32_t barriers;
++   uint32_t lws[3];
++   uint32_t cross_size;
++   uint32_t per_thread_size;
++   uint8_t cross_data[128];
++   uint32_t heap_set;
++   uint32_t heap_binding;
++   uint32_t table_pc_base;
++   uint32_t nsurf;
++   uint32_t bti[24];
++   uint32_t table_idx[24];
++   uint32_t elem[24];
++};
++
++uint8_t *anv_cm_pack(const uint8_t *d, size_t n, const uint64_t lws[3],
++                     uint32_t grf_bytes, size_t *out_size,
++                     char *err, size_t errlen);
++void anv_cm_opt_lws(const uint8_t *opt, size_t n, uint64_t lws[3]);
++
++struct anv_xess_kernel {
++   uint64_t hash;
++   uint32_t id;
++
++   nir_shader *nir;
++   uint32_t *spirv;
++   size_t spirv_size;
++   char *options;
++
++   struct util_queue_fence ready;
++   bool ok;
++
++   struct cmk_header header;
++   void *code;
++
++   uint64_t payload_address;
++   uint32_t payload_size;
++   uint32_t max_bti;
++   bool has_sampler;
++};
++
++struct anv_shader_data;
++
++bool anv_xess_available(const struct anv_physical_device *pdevice);
++
++PFN_vkVoidFunction anv_xess_get_proc_addr(const char *name);
++
++const struct anv_xess_kernel *
++anv_xess_kernel_for_nir(struct anv_device *device, const nir_shader *nir);
++
++bool anv_xess_fill_shader(const struct anv_xess_kernel *kernel,
++                          struct anv_shader_data *shader_data);
++
++struct anv_bo *anv_xess_payload_bo(struct anv_device *device);
++
++void anv_xess_device_finish(struct anv_device *device);
++
++#endif
+diff --git a/src/intel/vulkan/anv_xess_zebin.c b/src/intel/vulkan/anv_xess_zebin.c
+new file mode 100644
+index 0000000..7faeff5
+--- /dev/null
++++ b/src/intel/vulkan/anv_xess_zebin.c
+@@ -0,0 +1,461 @@
++/*
++ * Copyright © 2026 xess-xmx-linux contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "anv_xess.h"
++
++/* ---- .cmk packer ------------------------------------------------------------------------------------------------
++ * A C port of tools/cmk_pack.py as tools/cm-compile.sh calls it (kernel "auto", --heap auto --surf auto, group count
++ * 1,1,1): one kernel of the zebin ocloc wrote is packed into the CMK2 file anv_cm_kernel_replace() reads. The
++ * .ze_info YAML is not parsed but matched the way the script's regular expressions match it (Python's \s, \d and \w
++ * on the section decoded as Latin-1), and every input the script rejects is rejected here, so that both write the
++ * same bytes. Packing in the driver saves a python3 start per kernel. */
++struct anv_cm_sv {
++   const char *p;
++   size_t n;
++};
++
++#define ANV_CM_NPOS SIZE_MAX
++
++static bool
++anv_cm_py_space(uint8_t c)
++{
++   return (c >= 0x09 && c <= 0x0d) || (c >= 0x1c && c <= 0x20) || c == 0x85 || c == 0xa0;
++}
++
++static bool
++anv_cm_py_word(uint8_t c)   /* str.isalnum() or '_' */
++{
++   return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' ||
++          c == 0xaa || c == 0xb2 || c == 0xb3 || c == 0xb5 || c == 0xb9 || c == 0xba || (c >= 0xbc && c <= 0xbe) ||
++          (c >= 0xc0 && c != 0xd7 && c != 0xf7);
++}
++
++static size_t
++anv_cm_sv_find(struct anv_cm_sv s, size_t from, const char *sub)
++{
++   const size_t k = strlen(sub);
++   for (size_t i = from; i <= s.n && s.n - i >= k; i++)
++      if (memcmp(s.p + i, sub, k) == 0)
++         return i;
++   return ANV_CM_NPOS;
++}
++
++/* str.split(sep)[1], if sep occurs */
++static bool
++anv_cm_sv_split1(struct anv_cm_sv s, const char *sep, struct anv_cm_sv *out)
++{
++   const size_t a = anv_cm_sv_find(s, 0, sep);
++   if (a == ANV_CM_NPOS)
++      return false;
++   const size_t from = a + strlen(sep), b = anv_cm_sv_find(s, from, sep);
++   *out = (struct anv_cm_sv) { s.p + from, (b == ANV_CM_NPOS ? s.n : b) - from };
++   return true;
++}
++
++/* str.split(sep)[0] */
++static struct anv_cm_sv
++anv_cm_sv_split0(struct anv_cm_sv s, const char *sep)
++{
++   const size_t a = anv_cm_sv_find(s, 0, sep);
++   return (struct anv_cm_sv) { s.p, a == ANV_CM_NPOS ? s.n : a };
++}
++
++/* the pattern pieces \s+, a literal, (\d+) and (\w+) at *i; *i moves past them on a match */
++static bool
++anv_cm_re_ws(struct anv_cm_sv s, size_t *i)
++{
++   size_t j = *i;
++   while (j < s.n && anv_cm_py_space(s.p[j]))
++      j++;
++   if (j == *i)
++      return false;
++   *i = j;
++   return true;
++}
++
++static bool
++anv_cm_re_lit(struct anv_cm_sv s, size_t *i, const char *lit)
++{
++   const size_t k = strlen(lit);
++   if (*i > s.n || s.n - *i < k || memcmp(s.p + *i, lit, k) != 0)
++      return false;
++   *i += k;
++   return true;
++}
++
++static bool
++anv_cm_re_num(struct anv_cm_sv s, size_t *i, uint64_t *v)   /* saturates; such values fail later, as in Python */
++{
++   size_t j = *i;
++   uint64_t x = 0;
++   while (j < s.n && s.p[j] >= '0' && s.p[j] <= '9') {
++      const unsigned d = s.p[j] - '0';
++      x = x > (UINT64_MAX - d) / 10 ? UINT64_MAX : x * 10 + d;
++      j++;
++   }
++   if (j == *i)
++      return false;
++   *i = j;
++   *v = x;
++   return true;
++}
++
++static bool
++anv_cm_re_word(struct anv_cm_sv s, size_t *i, struct anv_cm_sv *w)
++{
++   size_t j = *i;
++   while (j < s.n && anv_cm_py_word(s.p[j]))
++      j++;
++   if (j == *i)
++      return false;
++   *w = (struct anv_cm_sv) { s.p + *i, j - *i };
++   *i = j;
++   return true;
++}
++
++static bool
++anv_cm_sv_eq(struct anv_cm_sv s, const char *lit)
++{
++   return s.n == strlen(lit) && memcmp(s.p, lit, s.n) == 0;
++}
++
++/* re.search(r"\n\s+" + key + r":\s+(\d+)", s) */
++static bool
++anv_cm_re_geti(struct anv_cm_sv s, const char *key, uint64_t *v)
++{
++   for (size_t i = 0; i < s.n; i++) {
++      size_t j = i + 1;
++      if (s.p[i] == '\n' && anv_cm_re_ws(s, &j) && anv_cm_re_lit(s, &j, key) && anv_cm_re_lit(s, &j, ":") &&
++          anv_cm_re_ws(s, &j) && anv_cm_re_num(s, &j, v))
++         return true;
++   }
++   return false;
++}
++
++/* re.finditer(r"- arg_type:\s+(\w+)\s+offset:\s+(\d+)\s+size:\s+(\d+)", s), one match per call from *pos */
++static bool
++anv_cm_re_next_arg(struct anv_cm_sv s, size_t *pos, struct anv_cm_sv *type, uint64_t *off, uint64_t *size)
++{
++   for (size_t i = anv_cm_sv_find(s, *pos, "- arg_type:"); i != ANV_CM_NPOS; i = anv_cm_sv_find(s, i + 1, "- arg_type:")) {
++      size_t j = i + strlen("- arg_type:");
++      if (anv_cm_re_ws(s, &j) && anv_cm_re_word(s, &j, type) && anv_cm_re_ws(s, &j) &&
++          anv_cm_re_lit(s, &j, "offset:") && anv_cm_re_ws(s, &j) && anv_cm_re_num(s, &j, off) && anv_cm_re_ws(s, &j) &&
++          anv_cm_re_lit(s, &j, "size:") && anv_cm_re_ws(s, &j) && anv_cm_re_num(s, &j, size)) {
++         *pos = j;
++         return true;
++      }
++   }
++   return false;
++}
++
++/* re.finditer(r"bti_value:\s+(\d+)\s+arg_index:\s+(\d+)", s), one match per call from *pos */
++static bool
++anv_cm_re_next_bti(struct anv_cm_sv s, size_t *pos, uint64_t *bti, uint64_t *arg)
++{
++   for (size_t i = anv_cm_sv_find(s, *pos, "bti_value:"); i != ANV_CM_NPOS; i = anv_cm_sv_find(s, i + 1, "bti_value:")) {
++      size_t j = i + strlen("bti_value:");
++      if (anv_cm_re_ws(s, &j) && anv_cm_re_num(s, &j, bti) && anv_cm_re_ws(s, &j) &&
++          anv_cm_re_lit(s, &j, "arg_index:") && anv_cm_re_ws(s, &j) && anv_cm_re_num(s, &j, arg)) {
++         *pos = j;
++         return true;
++      }
++   }
++   return false;
++}
++
++/* bytes.decode() (strict UTF-8) succeeds */
++static bool
++anv_cm_utf8_ok(const uint8_t *s, size_t n)
++{
++   for (size_t i = 0; i < n;) {
++      const uint8_t c = s[i];
++      unsigned len, cp;
++      if (c < 0x80) {
++         i++;
++         continue;
++      } else if (c >= 0xc2 && c <= 0xdf) {
++         len = 2, cp = c & 0x1f;
++      } else if (c >= 0xe0 && c <= 0xef) {
++         len = 3, cp = c & 0x0f;
++      } else if (c >= 0xf0 && c <= 0xf4) {
++         len = 4, cp = c & 0x07;
++      } else {
++         return false;
++      }
++      if (n - i < len)
++         return false;
++      for (unsigned k = 1; k < len; k++) {
++         if ((s[i + k] & 0xc0) != 0x80)
++            return false;
++         cp = cp << 6 | (s[i + k] & 0x3f);
++      }
++      if ((len == 3 && (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff))) || (len == 4 && (cp < 0x10000 || cp > 0x10ffff)))
++         return false;
++      i += len;
++   }
++   return true;
++}
++
++static uint64_t
++anv_cm_rd_le(const uint8_t *p, unsigned bytes)
++{
++   uint64_t v = 0;
++   for (unsigned i = 0; i < bytes; i++)
++      v |= (uint64_t)p[i] << (8 * i);
++   return v;
++}
++
++static void
++anv_cm_wr32(uint8_t *p, uint32_t v)
++{
++   for (unsigned i = 0; i < 4; i++)
++      p[i] = v >> (8 * i);
++}
++
++/* d[off:off + size] with Python's clamping */
++static struct anv_cm_sv
++anv_cm_slice(const uint8_t *d, size_t n, uint64_t off, uint64_t size)
++{
++   const uint64_t a = MIN2(off, (uint64_t)n);
++   const uint64_t b = size > n - a ? n : a + size;
++   return (struct anv_cm_sv) { (const char *)d + a, b - a };
++}
++
++#define ANV_CM_HEADER_SIZE 472
++
++/* Packs zebin d (n bytes) for the work-group size lws into a malloc'd CMK2 image; NULL and a reason on failure. */
++uint8_t *
++anv_cm_pack(const uint8_t *d, size_t n, const uint64_t lws[3], uint32_t grf_bytes, size_t *out_size,
++            char *err, size_t errlen)
++{
++#define PACK_FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto fail; } while (0)
++   char *s = NULL;
++   uint8_t *out = NULL;
++   /* the ELF section headers */
++   if (n < 4 || memcmp(d, "\x7f" "ELF", 4) != 0)
++      PACK_FAIL("not an ELF file");
++   if (n < 0x40)
++      PACK_FAIL("truncated ELF header");
++   const uint64_t shoff = anv_cm_rd_le(d + 0x28, 8);
++   const unsigned shentsize = anv_cm_rd_le(d + 0x3a, 2), shnum = anv_cm_rd_le(d + 0x3c, 2),
++                  shstrndx = anv_cm_rd_le(d + 0x3e, 2);
++   if (shstrndx >= shnum)
++      PACK_FAIL("no section name table");
++   for (unsigned k = 0; k < shnum; k++) {
++      const uint64_t o = shoff + (uint64_t)k * shentsize;
++      if (o < shoff || o > n || n - o < 40)
++         PACK_FAIL("section header %u out of the file", k);
++   }
++#define SEC(k, field) anv_cm_rd_le(d + shoff + (uint64_t)(k) * shentsize + (field), (field) < 8 ? 4 : 8)
++   const uint64_t stroff = SEC(shstrndx, 24);
++   /* every section name must be readable (the script decodes them all); the kernel is the first .text.* that is
++    * not .text.Intel_*, its code and .ze_info the last section of that name */
++   int text = -1, zeinfo = -1;
++   struct anv_cm_sv kname = { NULL, 0 };
++   for (unsigned k = 0; k < shnum; k++) {
++      const uint64_t no = stroff + SEC(k, 0);
++      if (no < stroff || no >= n)
++         PACK_FAIL("section name %u out of the file", k);
++      const uint8_t *nm = d + no, *end = memchr(nm, 0, n - no);
++      if (!end)
++         PACK_FAIL("section name %u not terminated", k);
++      const size_t len = end - nm;
++      if (!anv_cm_utf8_ok(nm, len))
++         PACK_FAIL("section name %u is not UTF-8", k);
++      if (!kname.p && len >= 6 && memcmp(nm, ".text.", 6) == 0 && !(len >= 12 && memcmp(nm, ".text.Intel_", 12) == 0))
++         kname = (struct anv_cm_sv) { (const char *)nm + 6, len - 6 };
++      if (len == 8 && memcmp(nm, ".ze_info", 8) == 0)
++         zeinfo = k;
++   }
++   if (!kname.p)
++      PACK_FAIL("no kernel in the zebin");
++   for (unsigned k = 0; k < shnum; k++) {
++      const uint8_t *nm = d + stroff + SEC(k, 0);
++      if (strlen((const char *)nm) == kname.n + 6 && memcmp(nm, ".text.", 6) == 0 && memcmp(nm + 6, kname.p, kname.n) == 0)
++         text = k;
++   }
++   if (zeinfo < 0)
++      PACK_FAIL("no .ze_info");
++   for (size_t i = 0; i < kname.n; i++)
++      if ((uint8_t)kname.p[i] >= 0x80)
++         PACK_FAIL("kernel name is not ASCII");   /* the script's Latin-1/UTF-8 comparison could never match it */
++   const struct anv_cm_sv code = anv_cm_slice(d, n, SEC(text, 24), SEC(text, 32));
++   const struct anv_cm_sv info = anv_cm_slice(d, n, SEC(zeinfo, 24), SEC(zeinfo, 32));
++#undef SEC
++
++   /* the kernel's block: re.split(r"\n  - name:\s+", "\n" + info[info.index("kernels:"):]), the first piece that
++    * starts with the kernel's name */
++   const size_t ki = anv_cm_sv_find(info, 0, "kernels:");
++   if (ki == ANV_CM_NPOS)
++      PACK_FAIL("no kernels in .ze_info");
++   s = malloc(info.n - ki + 1);
++   if (!s)
++      PACK_FAIL("out of memory");
++   s[0] = '\n';
++   memcpy(s + 1, info.p + ki, info.n - ki);
++   const struct anv_cm_sv all = { s, info.n - ki + 1 };
++   struct anv_cm_sv blk = { NULL, 0 };
++   for (size_t from = 0;;) {
++      size_t ms = ANV_CM_NPOS, me = 0;
++      for (size_t i = anv_cm_sv_find(all, from, "\n  - name:"); i != ANV_CM_NPOS; i = anv_cm_sv_find(all, i + 1, "\n  - name:")) {
++         size_t j = i + strlen("\n  - name:");
++         if (anv_cm_re_ws(all, &j)) {
++            ms = i, me = j;
++            break;
++         }
++      }
++      const struct anv_cm_sv piece = { all.p + from, (ms == ANV_CM_NPOS ? all.n : ms) - from };
++      if (piece.n >= kname.n && memcmp(piece.p, kname.p, kname.n) == 0) {
++         blk = piece;
++         break;
++      }
++      if (ms == ANV_CM_NPOS)
++         break;
++      from = me;
++   }
++   if (!blk.p)
++      PACK_FAIL("kernel %.*s not in .ze_info", (int)kname.n, kname.p);
++   /* the driver gives kernels no scratch or private memory (as the script) */
++   if (anv_cm_sv_find(blk, 0, "per_thread_memory_buffers") != ANV_CM_NPOS)
++      PACK_FAIL("kernel %.*s needs scratch or private memory, which the driver does not provide", (int)kname.n, kname.p);
++   uint64_t grf = 128, slm = 0, barriers = 0;
++   anv_cm_re_geti(blk, "grf_count", &grf);
++   anv_cm_re_geti(blk, "slm_size", &slm);
++   anv_cm_re_geti(blk, "barrier_count", &barriers);
++   for (size_t i = anv_cm_sv_find(blk, 0, "addrspace:"); i != ANV_CM_NPOS; i = anv_cm_sv_find(blk, i + 1, "addrspace:")) {
++      size_t j = i + strlen("addrspace:");
++      if (anv_cm_re_ws(blk, &j) && anv_cm_re_lit(blk, &j, "sampler")) {
++         barriers |= 0x80000000u;
++         break;
++      }
++   }
++   for (unsigned k = 0; k < 3; k++)
++      if (lws[k] > UINT32_MAX)
++         PACK_FAIL("work-group size out of range");
++
++   /* cross-thread data */
++   uint8_t cross[128] = { 0 };
++   uint64_t cross_size = 0;
++   struct anv_cm_sv pay = { NULL, 0 }, typ;
++   if (anv_cm_sv_split1(blk, "payload_arguments:", &pay))
++      pay = anv_cm_sv_split0(pay, "per_thread_payload_arguments:");
++   uint64_t off, size;
++   for (size_t pos = 0; pay.p && anv_cm_re_next_arg(pay, &pos, &typ, &off, &size);) {
++      if (size == 0)
++         continue;
++      cross_size = MAX2(cross_size, off > UINT64_MAX - size ? UINT64_MAX : off + size);
++      if (anv_cm_sv_eq(typ, "local_size") || anv_cm_sv_eq(typ, "enqueued_local_size") || anv_cm_sv_eq(typ, "group_count")) {
++         if (off > sizeof(cross) - 12)
++            PACK_FAIL("cross-thread argument at %" PRIu64 " out of range", off);
++         const bool gc = anv_cm_sv_eq(typ, "group_count");   /* written once per shader: 1,1,1 */
++         for (unsigned k = 0; k < 3; k++)
++            anv_cm_wr32(cross + off + 4 * k, gc ? 1 : (uint32_t)lws[k]);
++      } else if (anv_cm_sv_eq(typ, "work_dimensions")) {
++         if (off > sizeof(cross) - 4)
++            PACK_FAIL("cross-thread argument at %" PRIu64 " out of range", off);
++         anv_cm_wr32(cross + off, lws[2] > 1 ? 3 : (lws[1] > 1 ? 2 : 1));
++      }
++   }
++   cross_size = cross_size > sizeof(cross) ? UINT64_MAX : (cross_size + 31) / 32 * 32;
++   if (cross_size > sizeof(cross))
++      PACK_FAIL("cross-thread data larger than 128 bytes");
++
++   /* per-thread data: one GRF per thread */
++   uint64_t per_size = 0;
++   struct anv_cm_sv per;
++   if (anv_cm_sv_split1(blk, "per_thread_payload_arguments:", &per)) {
++      for (size_t pos = 0; anv_cm_re_next_arg(per, &pos, &typ, &off, &size);)
++         per_size = MAX2(per_size, off > UINT64_MAX - size ? UINT64_MAX : off + size);
++   }
++   if (per_size <= UINT32_MAX)
++      per_size = (per_size + grf_bytes - 1) / grf_bytes * grf_bytes;
++   if (per_size > UINT32_MAX)
++      PACK_FAIL("per-thread data out of range");
++
++   /* surfaces in argument order; surface k is the k-th descriptor table */
++   uint64_t bti_arg[24], bti_val[24], b, a;
++   unsigned ns = 0;
++   struct anv_cm_sv bt;
++   if (anv_cm_sv_split1(blk, "binding_table_indices:", &bt)) {
++      for (size_t pos = 0; anv_cm_re_next_bti(bt, &pos, &b, &a);) {
++         unsigned k = 0;
++         while (k < ns && bti_arg[k] != a)
++            k++;
++         if (k == ns) {
++            if (ns == ARRAY_SIZE(bti_arg))
++               PACK_FAIL("more than 24 surfaces");
++            /* sorted by argument index */
++            while (k > 0 && bti_arg[k - 1] > a) {
++               bti_arg[k] = bti_arg[k - 1];
++               bti_val[k] = bti_val[k - 1];
++               k--;
++            }
++            bti_arg[k] = a;
++            ns++;
++         }
++         bti_val[k] = b;
++      }
++   }
++   if (grf > UINT32_MAX || slm > UINT32_MAX || barriers > UINT32_MAX || code.n > UINT32_MAX)
++      PACK_FAIL("header value out of range");
++   for (unsigned k = 0; k < ns; k++)
++      if (bti_val[k] > UINT32_MAX)
++         PACK_FAIL("binding table index out of range");
++
++   *out_size = ANV_CM_HEADER_SIZE + code.n;
++   out = calloc(1, *out_size);
++   if (!out)
++      PACK_FAIL("out of memory");
++   memcpy(out, "CMK2", 4);
++   const uint64_t hdr[9] = { code.n, grf, slm, barriers, lws[0], lws[1], lws[2], cross_size, per_size };
++   for (unsigned k = 0; k < 9; k++)
++      anv_cm_wr32(out + 4 + 4 * k, hdr[k]);
++   memcpy(out + 40, cross, sizeof(cross));
++   anv_cm_wr32(out + 168, 0xffffffffu);   /* heap set: found at pipeline creation; binding and table base 0 */
++   anv_cm_wr32(out + 180, ns);
++   for (unsigned k = 0; k < ns; k++) {
++      anv_cm_wr32(out + 184 + 4 * k, bti_val[k]);
++      anv_cm_wr32(out + 280 + 4 * k, k);    /* table k, element 0 */
++   }
++   memcpy(out + ANV_CM_HEADER_SIZE, code.p, code.n);
++   free(s);
++   return out;
++fail:
++   free(s);
++   free(out);
++   return NULL;
++#undef PACK_FAIL
++}
++
++/* The work-group size in the compile options, read as tools/cm-compile.sh reads it (NUL bytes dropped, the first
++ * "LWS_SIZE_X=<n> -DLWS_SIZE_Y=<n> -DLWS_SIZE_Z=<n>"), else 1,1,1. */
++void
++anv_cm_opt_lws(const uint8_t *opt, size_t n, uint64_t lws[3])
++{
++   lws[0] = lws[1] = lws[2] = 1;
++   char *t = malloc(n + 1);
++   if (!t)
++      return;
++   size_t m = 0;
++   for (size_t i = 0; i < n; i++)
++      if (opt[i])
++         t[m++] = opt[i];
++   const struct anv_cm_sv s = { t, m };
++   for (size_t i = anv_cm_sv_find(s, 0, "LWS_SIZE_X="); i != ANV_CM_NPOS; i = anv_cm_sv_find(s, i + 1, "LWS_SIZE_X=")) {
++      size_t j = i + strlen("LWS_SIZE_X=");
++      uint64_t v[3];
++      if (anv_cm_re_num(s, &j, &v[0]) && anv_cm_re_lit(s, &j, " -DLWS_SIZE_Y=") && anv_cm_re_num(s, &j, &v[1]) &&
++          anv_cm_re_lit(s, &j, " -DLWS_SIZE_Z=") && anv_cm_re_num(s, &j, &v[2])) {
++         memcpy(lws, v, sizeof(v));
++         break;
++      }
++   }
++   free(t);
++}
+diff --git a/src/intel/vulkan/genX_cmd_buffer.c b/src/intel/vulkan/genX_cmd_buffer.c
+index 78d23f3..2ced4ab 100644
+--- a/src/intel/vulkan/genX_cmd_buffer.c
++++ b/src/intel/vulkan/genX_cmd_buffer.c
+@@ -36,6 +36,8 @@
+ #include "genxml/gen_macros.h"
+ #include "genxml/genX_pack.h"
+ 
++#include "anv_xess.h"
++
+ #include "ds/intel_tracepoints.h"
+ 
+ #include "genX_mi_builder.h"
+@@ -2909,6 +2911,66 @@ emit_samplers(struct anv_cmd_buffer *cmd_buffer,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++emit_xess_tables(struct anv_cmd_buffer *cmd_buffer,
++                 const struct anv_xess_kernel *kernel,
++                 struct anv_state *bt_state,
++                 struct anv_state *sampler_state)
++{
++   const struct anv_cmd_compute_state *compute = &cmd_buffer->state.compute;
++   uint32_t state_offset;
++
++   *bt_state = anv_cmd_buffer_alloc_binding_table(cmd_buffer,
++                                                  kernel->max_bti + 1,
++                                                  &state_offset);
++   if (bt_state->map == NULL)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   const struct anv_state null_state =
++      anv_null_surface_state_for_binding_table(cmd_buffer->device);
++   uint32_t *bt_map = bt_state->map;
++   for (uint32_t i = 0; i <= kernel->max_bti; i++)
++      bt_map[i] = null_state.offset + state_offset;
++   for (uint32_t i = 0; i < kernel->header.nsurf; i++) {
++      if (i < compute->xess.surface_count)
++         bt_map[kernel->header.bti[i]] = compute->xess.surfaces.offset +
++                                         i * ANV_SURFACE_STATE_SIZE +
++                                         state_offset;
++   }
++
++   *sampler_state = compute->xess.sampler;
++   if (kernel->has_sampler && sampler_state->map == NULL) {
++      *sampler_state = anv_cmd_buffer_alloc_dynamic_state(cmd_buffer, 16, 32);
++      if (sampler_state->map == NULL)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++      struct GENX(SAMPLER_STATE) sampler = {
++         .TextureBorderColorMode = DX10OGL,
++         .LODPreClampMode = CLAMP_MODE_OGL,
++         .MipModeFilter = MIPFILTER_LINEAR,
++         .MagModeFilter = MAPFILTER_LINEAR,
++         .MinModeFilter = MAPFILTER_LINEAR,
++         .MaxLOD = 14,
++         .CubeSurfaceControlMode = OVERRIDE,
++         .LODClampMagnificationMode = MIPNONE,
++         .RAddressMinFilterRoundingEnable = true,
++         .RAddressMagFilterRoundingEnable = true,
++         .VAddressMinFilterRoundingEnable = true,
++         .VAddressMagFilterRoundingEnable = true,
++         .UAddressMinFilterRoundingEnable = true,
++         .UAddressMagFilterRoundingEnable = true,
++         .TCXAddressControlMode = TCM_CLAMP,
++         .TCYAddressControlMode = TCM_CLAMP,
++         .TCZAddressControlMode = TCM_CLAMP,
++      };
++      GENX(SAMPLER_STATE_pack)(NULL, sampler_state->map, &sampler);
++   }
++
++   anv_reloc_list_add_bo(cmd_buffer->batch.relocs,
++                         anv_xess_payload_bo(cmd_buffer->device));
++   return VK_SUCCESS;
++}
++
+ uint32_t
+ genX(cmd_buffer_flush_descriptor_sets)(struct anv_cmd_buffer *cmd_buffer,
+                                        struct anv_bind_point_state *bind_state,
+@@ -2930,6 +2992,16 @@ genX(cmd_buffer_flush_descriptor_sets)(struct anv_cmd_buffer *cmd_buffer,
+       if ((vk_stage & dirty) == 0)
+          continue;
+ 
++      if (shaders[i]->xess) {
++         result = emit_xess_tables(cmd_buffer, shaders[i]->xess,
++                                   &cmd_buffer->state.binding_tables[stage],
++                                   &cmd_buffer->state.samplers[stage]);
++         if (result != VK_SUCCESS)
++            break;
++         flushed |= vk_stage;
++         continue;
++      }
++
+       assert(stage < ARRAY_SIZE(cmd_buffer->state.samplers));
+       result = emit_samplers(cmd_buffer, bind_state, &shaders[i]->bind_map,
+                              &cmd_buffer->state.samplers[stage]);
+@@ -2968,6 +3040,18 @@ genX(cmd_buffer_flush_descriptor_sets)(struct anv_cmd_buffer *cmd_buffer,
+ 
+          mesa_shader_stage stage = shaders[i]->vk.stage;
+ 
++         if (shaders[i]->xess) {
++            result = emit_xess_tables(cmd_buffer, shaders[i]->xess,
++                                      &cmd_buffer->state.binding_tables[stage],
++                                      &cmd_buffer->state.samplers[stage]);
++            if (result != VK_SUCCESS) {
++               anv_batch_set_error(&cmd_buffer->batch, result);
++               return 0;
++            }
++            flushed |= mesa_to_vk_shader_stage(stage);
++            continue;
++         }
++
+          result = emit_samplers(cmd_buffer, bind_state, &shaders[i]->bind_map,
+                                 &cmd_buffer->state.samplers[stage]);
+          if (result != VK_SUCCESS) {
+diff --git a/src/intel/vulkan/genX_cmd_compute.c b/src/intel/vulkan/genX_cmd_compute.c
+index bdb6469..bf6e6f7 100644
+--- a/src/intel/vulkan/genX_cmd_compute.c
++++ b/src/intel/vulkan/genX_cmd_compute.c
+@@ -195,6 +195,9 @@ cmd_buffer_flush_compute_state(struct anv_cmd_buffer *cmd_buffer,
+       genX(cmd_buffer_flush_push_descriptors)(cmd_buffer, bind_state),
+       "dirty compute descriptor");
+ 
++   if (comp_state->shader && comp_state->shader->xess)
++      cmd_buffer->state.descriptors_dirty |= VK_SHADER_STAGE_COMPUTE_BIT;
++
+    if (!cmd_buffer->device->physical->uses_efficient_64bit &&
+        (cmd_buffer->state.descriptors_dirty & VK_SHADER_STAGE_COMPUTE_BIT)) {
+       if (indirect_set != NULL) {
+@@ -853,6 +856,10 @@ void genX(CmdDispatchBase)(
+    if (anv_batch_has_error(&cmd_buffer->batch))
+       return;
+ 
++   if (comp_state->shader->xess &&
++       (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0))
++      return;
++
+    anv_cmd_buffer_push_driver_values(cmd_buffer, bind_map,
+                                      baseGroupX, baseGroupY, baseGroupZ,
+                                      groupCountX, groupCountY, groupCountZ,
+diff --git a/src/intel/vulkan/genX_shader.c b/src/intel/vulkan/genX_shader.c
+index 67cf227..f3f8dc9 100644
+--- a/src/intel/vulkan/genX_shader.c
++++ b/src/intel/vulkan/genX_shader.c
+@@ -9,6 +9,8 @@
+ #include "genxml/genX_pack.h"
+ #include "genxml/genX_rt_pack.h"
+ 
++#include "anv_xess.h"
++
+ #include "common/intel_common.h"
+ #include "common/intel_compute_slm.h"
+ 
+@@ -1253,6 +1255,16 @@ emit_cs_shader(struct anv_batch *batch,
+          .EmitInlineParameter            = shader->bind_map.inline_dwords_count > 0,
+       };
+ 
++#if GFX_VERx10 == 125
++      if (shader->xess) {
++         walker.IndirectDataLength = shader->xess->payload_size;
++         walker.IndirectDataStartAddress = shader->xess->payload_address;
++         walker.InterfaceDescriptor.SamplerCount = shader->xess->has_sampler;
++         walker.InterfaceDescriptor.BindingTableEntryCount =
++            MIN2(shader->xess->max_bti + 1, 31);
++      }
++#endif
++
+       assert(ARRAY_SIZE(shader->cs.gfx125.compute_walker_body) >=
+              GENX(COMPUTE_WALKER_BODY_length));
+       GENX(COMPUTE_WALKER_BODY_pack)(NULL,
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+index 21725fd..bd25040 100644
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -248,6 +248,9 @@ libanv_files = files(
+   'anv_video.c',
+   'anv_video_brc_tables.c',
+   'anv_wsi.c',
++  'anv_xess.c',
++  'anv_xess.h',
++  'anv_xess_zebin.c',
+   'bvh/anv_bvh_defines.h',
+ )
+ 
