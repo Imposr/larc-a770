@@ -1,0 +1,100 @@
+Generated-by: LLM
+
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+index fec8559..2f98f5b 100644
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -1669,6 +1669,26 @@ anv_device_alloc_bo(struct anv_device *device,
+       size += (size / INTEL_AUX_MAP_MAIN_SIZE_SCALEDOWN);
+    }
+ 
++   const enum anv_bo_alloc_flags no_overflow_flags =
++      ANV_BO_ALLOC_EXTERNAL |
++      ANV_BO_ALLOC_MAPPED |
++      ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE |
++      ANV_BO_ALLOC_NO_LOCAL_MEM |
++      ANV_BO_ALLOC_SCANOUT |
++      ANV_BO_ALLOC_DESCRIPTOR_POOL |
++      ANV_BO_ALLOC_TRTT |
++      ANV_BO_ALLOC_PROTECTED |
++      ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL |
++      ANV_BO_ALLOC_INTERNAL |
++      ANV_BO_ALLOC_AUX_CCS |
++      ANV_BO_ALLOC_COMPRESSED |
++      ANV_BO_ALLOC_SLAB_PARENT;
++   if (device->vram_overflow_limit > 0 &&
++       !(alloc_flags & no_overflow_flags) &&
++       p_atomic_read(&device->vram_placed) + size >
++       device->vram_overflow_limit)
++      alloc_flags |= ANV_BO_ALLOC_NO_LOCAL_MEM;
++
+    uint32_t alignment = anv_bo_vma_calc_alignment_requirement(device, alloc_flags, size);
+    /* calling in here to avoid the 4k size promotion */
+    *bo_out = anv_slab_bo_alloc(device, name, size, alignment, alloc_flags);
+@@ -1779,6 +1799,12 @@ anv_device_alloc_bo(struct anv_device *device,
+    struct anv_bo *bo = anv_device_lookup_bo(device, new_bo.gem_handle);
+    *bo = new_bo;
+ 
++   if (anv_physical_device_has_vram(device->physical) &&
++       !(alloc_flags & ANV_BO_ALLOC_NO_LOCAL_MEM)) {
++      bo->vram_counted = true;
++      p_atomic_add(&device->vram_placed, bo->size);
++   }
++
+    *bo_out = bo;
+ 
+    ANV_RMV(bo_allocate, device, bo);
+@@ -2196,6 +2222,9 @@ anv_device_release_bo(struct anv_device *device,
+    assert(bo_is_xe_userptr ||
+           anv_device_lookup_bo(device, bo->gem_handle) == bo);
+ 
++   if (bo->vram_counted)
++      p_atomic_add(&device->vram_placed, -(int64_t)bo->size);
++
+    ANV_RMV(bo_destroy, device, bo);
+ 
+    /* Memset the BO just in case.  The refcount being zero should be enough to
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+index 8261135..750d87d 100644
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -986,6 +986,16 @@ VkResult anv_CreateDevice(
+    simple_mtx_init(&device->mutex, mtx_plain);
+    simple_mtx_init(&device->utrace_mutex, mtx_plain);
+ 
++   if (anv_physical_device_has_vram(physical_device)) {
++      const uint64_t percent =
++         debug_get_num_option("ANV_VRAM_OVERFLOW", 97);
++      if (percent > 0 && percent < 100) {
++         device->vram_overflow_limit =
++            (physical_device->vram_mappable.size +
++             physical_device->vram_non_mappable.size) / 100 * percent;
++      }
++   }
++
+    if (mtx_init(&device->fault.mutex, mtx_plain) != thrd_success) {
+       result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+       goto fail_mutex;
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index e840a9d..af07adc 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -421,6 +421,8 @@ enum anv_bo_alloc_flags {
+ struct anv_bo {
+    const char *name;
+ 
++   bool vram_counted;
++
+    /* The VMA heap in anv_device from which this BO takes its offset.
+     *
+     * This can only be NULL when has_fixed_address is true.
+@@ -2656,6 +2658,9 @@ struct anv_device {
+ 
+     simple_mtx_t                                utrace_mutex;
+ 
++    uint64_t                                    vram_placed;
++    uint64_t                                    vram_overflow_limit;
++
+     simple_mtx_t                                xess_mutex;
+     struct anv_xess *                           xess;
+ 

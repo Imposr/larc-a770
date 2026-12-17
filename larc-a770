@@ -6,7 +6,10 @@
 #                                           Intel's shader compiler (35 MB, for XeSS on the card's matrix units)
 #   ./larc-a770 prepare [THREADS]           make all shaders ahead (the first time takes long)
 #   ./larc-a770 status                      what is running and how far the preparation is
-#   ./larc-a770 play                        start the game
+#   ./larc-a770 play [--now | --prepare | --prepare-all]
+#                                           start the game; in a terminal it first asks whether to prepare shaders:
+#                                           --prepare makes only what is missing, --prepare-all deletes the made pipelines and
+#                                           the driver's shader cache and makes them all again (about half an hour)
 #   ./larc-a770 stop                        close the game or pause the preparation
 #   ./larc-a770 settings [all | WORD]       show the graphics settings; in the game, F10 opens them as a menu
 #   ./larc-a770 set NAME VALUE              change one, for example: set render 576, set water_quality low
@@ -81,6 +84,12 @@ END
   mv "$t/compiler" "$d/compiler"; rm -rf "$t"; say "xmx:     ready"
 }
 
+# The card's own memory in MB as the driver reports it, rounded to whole GB (a driver reports a little less). 0: unknown.
+vram_mb() {
+  local b; b=$(VK_DRIVER_FILES=$ICD vulkaninfo 2>/dev/null | awk '/memoryHeaps\[/{h=1} h && /size *=/{print $3; exit}')
+  [ -n "$b" ] && [ "$b" -gt 0 ] 2>/dev/null && echo $(( (b + 536870912) / 1073741824 * 1024 )) || echo 0
+}
+
 setup() {
   local loa="" xmx=1 card ids lib missing env x f
   while [ $# -gt 0 ]; do case "$1" in --larp-on-arc) [ $# -gt 1 ] || die "--larp-on-arc needs a folder"; loa=$(readlink -f -- "$2"); shift 2 ;; --no-xmx) xmx=0; shift ;; *) die "unknown option $1" ;; esac; done
@@ -105,10 +114,19 @@ setup() {
         grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$env" | grep -vE '^(LD_PRELOAD|HOME|NATIV64_RUN|NATIV64_D3D12|NATIV64_TIMEOUT|MESA_SHADER_CACHE_[A-Z_]*|VK_DRIVER_FILES|VK_ICD_FILENAMES|LARP_SHADER_REPLACE|XDG_[A-Z_]*)='
       else
         say "# Defaults, because larc has not tried to start the game yet."
-        x=$(sed -nE 's/.*\[Arc (A[0-9]+M?).*/\1/p' <<< "$card"); sed "/^#/d; s/^NATIV64_GPU=.*/NATIV64_GPU=${x:-DG2}/" "$HERE/settings.default.env"; x=$(ls -d "$LARC"/../xess/sdk-* 2>/dev/null | tail -1); [ -z "$x" ] || say "LARC_XESS_DIR=$(readlink -f "$x")"
+        x=$(sed -nE 's/.*\[Arc (A[0-9]+M?).*/\1/p' <<< "$card"); mb=$(vram_mb)
+        # larc's own rule: 3977 MB on a 10 GB card, in proportion to the card's memory, from 2048 to 8192
+        budget=$(( mb > 0 ? mb * 3977 / 10240 : 3977 )); budget=$(( budget < 2048 ? 2048 : budget > 8192 ? 8192 : budget ))
+        sed "/^#/d; s/^NATIV64_GPU=.*/NATIV64_GPU=${x:-DG2}/; s/^NATIV64_LARP_STREAM_BUDGET_MB=.*/NATIV64_LARP_STREAM_BUDGET_MB=$budget/" "$HERE/settings.default.env"; x=$(ls -d "$LARC"/../xess/sdk-* 2>/dev/null | tail -1); [ -z "$x" ] || say "LARC_XESS_DIR=$(readlink -f "$x")"
       fi; } > "$HERE/settings.env"
     say "options: settings.env written${env:+, from your last start in larc}"
   else say "options: settings.env kept"; fi
+  if ! grep -qE '^(# Tested on the A770 \(setup 0\.2\.1\)|LARP_DEFER_CACHED_COMPUTE=)' "$HERE/settings.env"; then
+    { say "# Tested on the A770 (setup 0.2.1): draws whose quad mask variant is not ready are drawn, not skipped (skipping made objects"
+      say "# vanish and was 4% slower), and compute pipelines are made when first used (700 MB less video memory at the same speed)."
+      say "LARP_QUAD_VARIANT_STRICT=0"; say "LARP_DEFER_CACHED_COMPUTE=1"; } >> "$HERE/settings.env"
+    say "options: LARP_QUAD_VARIANT_STRICT=0 and LARP_DEFER_CACHED_COMPUTE=1 added at the end of settings.env"
+  fi
   x=$LARC/nativ64/target/shader-replace
   if [ -n "$loa" ]; then
     for f in "$loa" "$loa/shader-replace" "$loa/larp-intel-arc/shader-replace"; do ls "$f"/*.compute.dxil >/dev/null 2>&1 && { lib=$f; break; }; done
@@ -164,7 +182,32 @@ prepare() {
   ( load_env ) || exit 1
   prepare_round "$n" || die "the preparation failed, see logs/prepare.log"
   if [ ! -s "$LIST" ]; then make_list || exit 1; prepare_round "$n" || die "the preparation failed, see logs/prepare.log"; fi
-  say "Next: ./larc-a770 play   (the first world load makes about 23,000 more shaders, once)"
+  [ "${FUNCNAME[1]:-}" = play ] || say "Next: ./larc-a770 play   (the first world load makes about 23,000 more shaders, once)"
+}
+
+play() {
+  [ -z "$(running)" ] || die "something is running already: ./larc-a770 status"
+  local how=ask k=""
+  case "${1:-}" in '') ;; --now) how=now ;; --prepare) how=missing ;; --prepare-all) how=all ;; *) die "unknown option $1 (--now, --prepare or --prepare-all)" ;; esac
+  ( load_env ) || exit 1
+  if [ "$how" = ask ]; then
+    how=now
+    if [ -t 0 ] && [ -t 1 ]; then
+      say "Before the game starts:  Enter  play now"
+      say "                         p      prepare first, only the shaders that are missing (quick when none are)"
+      say "                         a      prepare all shaders again from the start (about half an hour, then the first world load"
+      say "                                makes the rest again; your saves and settings stay)"
+      read -r -s -n 1 -t 15 -p "Your choice, or the game starts in 15 s: " k || true; echo
+      case "$k" in p | P) how=missing ;; a | A) how=all ;; esac
+    fi
+  fi
+  if [ "$how" = all ]; then
+    say "deleting the made pipelines and the driver's shader cache"
+    rm -rf -- "$C/mesa-cache" "$C"/pipelines/blobs-*; rm -f -- "$C/prepare-stamp.txt" "$C/prepare-failed.txt"
+  fi
+  [ "$how" = now ] || prepare
+  local l=$LOG/play-$(date +%Y%m%d-%H%M%S).log; setsid -f "$HERE/larc-a770" _engine > "$l" 2>&1 < /dev/null
+  say "starting, log: $l"; say "close it with Super+Q or your desktop's close key, or with ./larc-a770 stop"
 }
 
 stop_all() {
@@ -182,8 +225,7 @@ case "${1:-}" in
   setup) shift; setup "$@" ;;
   prepare) shift; prepare "$@" ;;
   status) r=$(running); say "${r:-nothing is running}"; [ ! -f "$LOG/prepare.log" ] || say "last preparation: $(progress)" ;;
-  play) [ -z "$(running)" ] || die "something is running already: ./larc-a770 status"
-    ( load_env ) || exit 1; l=$LOG/play-$(date +%Y%m%d-%H%M%S).log; setsid -f "$HERE/larc-a770" _engine > "$l" 2>&1 < /dev/null; say "starting, log: $l"; say "close it with Super+Q or your desktop's close key, or with ./larc-a770 stop" ;;
+  play) shift; play "$@" ;;
   stop) stop_all ;;
   settings) shift; exec python3 -I "$HERE/settings.py" show "$@" ;;
   set | preset) case "$(running)" in *play*) die "the game is running: use its menu (F10), or stop it first" ;; esac; exec python3 -I "$HERE/settings.py" "$@" ;;

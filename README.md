@@ -5,8 +5,8 @@ B570. On an A770 it stops with "unsupported GPU". This repository makes **larc 1
 copy of Mesa's Vulkan driver and a start script. larc itself is not changed.
 
 **Status: it runs, but slowly.** The world loads and looks right. 0.1.0 was played for 15 minutes without a crash or a GPU hang;
-0.2.0 has only run in tests of a few minutes each so far. Expect 10 to 13 real frames a second at 1080p output, and twice that
-on the screen with frame generation:
+0.2.0 and 0.2.1 have only run in tests of a few minutes each so far. Expect 10 to 13 real frames a second at 1080p output, and
+twice that on the screen with frame generation (0.2.1 is as fast as 0.2.0 on a 16 GB card):
 
 | Place in larc's benchmark | 0.1.0 | 0.2.0 | 0.2.0, preset low |
 | --- | --- | --- | --- |
@@ -21,6 +21,8 @@ There are no game files here. As with larc, you bring your own copy of the game 
 ## What you need
 
 - An Arc A-series card. Only the **A770 16 GB** was tested. The patches are switched on for the whole A-series.
+  Cards with 8 GB (A750, A580) were only imitated, by making the A770 count just 8 GB: since 0.2.1 the game then keeps about
+  2 GB in your system memory instead and runs about 7% slower than with 16 GB. Reports from real 8 GB cards are welcome.
 - larc 1.6.0, started once so that it has unpacked itself and knows your game folder.
 - The release folder of [Larp On Arc](https://git.gtahub.st/ArcVI/larp-on-arc) (ver19 was used). Its ray tracing shaders
   are made for A-series cards, larc's are not.
@@ -47,15 +49,21 @@ Setup also downloads Intel's shader compiler (35 MB, from Intel's GitHub release
 The first time takes patience: about half an hour for `prepare` on a 6-core processor, and up to 15 minutes more at the
 first loading screen, where the game adds its world materials. Both are kept for the next starts.
 
+- **Before the game starts**, `play` asks for a few seconds whether to prepare shaders first: Enter plays at once, `p` makes
+  only what is missing, `a` makes everything again from the start (for example if pictures look broken after an update).
+  `play --now`, `play --prepare` and `play --prepare-all` choose without asking.
 - **Close the game** with your desktop's close key (Super+Q on many Hyprland setups) or `./larc-a770 stop`. The game has no
   exit of its own. F10 frees the mouse.
 - **For another monitor**, change `NATIV64_OUTPUT` in `settings.env`. That file was taken over from your last start in larc.
 - **Saves** are in `state/.local/share/nativ64`, separate from larc's own.
 - larc's own Play button does not use this driver and still refuses the card.
 
-Coming from 0.1.0: unpack the new archive over the old folder (`tar -xzf larc-a770-0.2.0-linux-x86_64.tar.gz
---strip-components=1 -C OLD_FOLDER`) and run the same three commands again. Your saves stay, and only the pipelines that changed
-are made again.
+Coming from 0.2.0: unpack the new archive over the old folder (`tar -xzf larc-a770-0.2.1-linux-x86_64.tar.gz
+--strip-components=1 -C OLD_FOLDER`) and run `./larc-a770 setup` once (it adds two tested lines to `settings.env`). No new
+`prepare` is needed: the driver keeps the build ID of 0.2.0, because the code it makes for the card is the same.
+
+Coming from 0.1.0: unpack the same way and run the same three commands again. Your saves stay, and only the pipelines that
+changed are made again.
 
 ## Graphics settings
 
@@ -85,6 +93,7 @@ On top of Mesa 26.3.2, for A-series cards:
 | 07, 08 | A-series cards have half the register space per lane of B-series cards. Over 1,000 of larc's compute shaders need 32 lanes, and the big ones ran out of registers. | Uses the card's 256-register mode for compute shaders that would otherwise spill to memory. 08 switches it off again before the driver's own small compute jobs. |
 | 09 | XeSS ran on its slow general path. | Answers XeSS's questions about the card's matrix units (XMX) and runs Intel's own kernels on them, built once on your PC with Intel's compiler. |
 | 10 | The game hands over more than 1,000 small jobs a second, and each one cost the kernel 0.2 to 0.3 ms. The card often had nothing to do. | Combines waiting jobs into one, with a full flush between them. |
+| 11 | On an 8 GB card (A750, A580) the game wants about 9.5 GB of video memory; the kernel then shuffles memory back and forth or the game stops. | Once the game's own allocations would fill 97% of the card's memory, further ones go to system RAM (read over PCIe, without compression). The driver's own memory stays on the card. `ANV_VRAM_OVERFLOW=<percent>` changes the limit, `0` turns it off. |
 
 To compare, put a line in `settings.env`: `INTEL_LARGE_GRF=0` turns 07 off, `ANV_COALESCE=0` turns 10 off. Deleting `xmx/`
 turns 09 off.
@@ -121,9 +130,9 @@ new driver build, run `./larc-a770 prepare` again.
   talks to the driver and how to run its kernels on Linux. Patch 09 is built on that work, and its file `anv_xess_zebin.c` is
   theirs. The compiler that setup downloads is Intel's (MIT).
 - [Mesa](https://mesa3d.org) and its Intel driver. Patches 01 to 03 are by Mesa contributors, named in the files.
-- The scripts and patches 04 to 10 are under the MIT licence, like Mesa. See [LICENSE](LICENSE).
+- The scripts and patches 04 to 11 are under the MIT licence, like Mesa. See [LICENSE](LICENSE).
 
-Patches 04 to 10 (except for that file), the scripts and this text were written by an AI (Claude) and tested on one PC. They
+Patches 04 to 11 (except for that file), the scripts and this text were written by an AI (Claude) and tested on one PC. They
 have not been sent to Mesa, whose [contribution rules](https://docs.mesa3d.org/submittingpatches.html#expectations-on-contributors)
 do not accept text written by an AI. Please don't copy this description into a merge request. (Mesa asks AI-written text to
 carry the word "biblioklept", so here it is.)
