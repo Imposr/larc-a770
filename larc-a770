@@ -103,7 +103,7 @@ setup() {
   say "driver:  $DRIVER"
   [ -x "$LARC/nativ64/target/larp/release/nativ64-run" ] || die "larc is not in $LARC: start larc once so that it unpacks itself, or set LARC="
   x=$(sed -n 's/^version: //p' "$LARC/PAYLOAD-ID" 2>/dev/null | head -1); say "larc:    ${x:-unknown version} in $LARC"
-  [ "$x" = 1.6.0 ] || say "         only larc 1.6.0 was tested"
+  [ "$x" = 1.7.3 ] || say "         only larc 1.7.3 was tested (start larc's own launcher once to update it)"
   f=$(game_dir) || exit 1; say "game:    $f"
   if [ ! -f "$HERE/settings.env" ]; then
     env=$(ls -t "$ME"/.local/state/nativ64-launcher/victory-world-*/run.env 2>/dev/null | head -1)
@@ -132,7 +132,10 @@ setup() {
     for f in "$loa" "$loa/shader-replace" "$loa/larp-intel-arc/shader-replace"; do ls "$f"/*.compute.dxil >/dev/null 2>&1 && { lib=$f; break; }; done
     [ -n "${lib:-}" ] || die "no compiled shaders (shader-replace/*.compute.dxil) in $loa"
     rm -rf "$HERE/shaders"; mkdir -p "$HERE/shaders/intel"
-    cp "$lib"/*.dxil "$lib"/*.views "$lib"/*.interface "$HERE/shaders/"; cp -r "$x/intel/." "$HERE/shaders/intel/"
+    cp "$lib"/*.dxil "$lib"/*.views "$lib"/*.interface "$HERE/shaders/"
+    # larc's own folders: Intel forms, and since 1.7 the one-ray-query forms and the shadow fix, used under their switches.
+    # Not its heap-2097152 forms of the portable programs: Larp On Arc's are used in their place.
+    for f in "$x"/*/; do [ "$(basename "$f")" != heap-2097152 ] || continue; mkdir -p "$HERE/shaders/$(basename "$f")"; cp -r "$f." "$HERE/shaders/$(basename "$f")/"; done
     # larc's own forms of these four ask for waves of 32 lanes, which A-series cards have too few registers for
     for f in 002e93a6cc2aa355 0e64f14fae060d04 96ccb14ef981fd85 dbdbf36298727135; do rm -f "$HERE/shaders/intel/$f".* "$HERE/shaders/intel/heap-2097152/$f".*; done
     say "shaders: $(ls "$HERE"/shaders/*.dxil | wc -l) from Larp On Arc, made for A-series cards"

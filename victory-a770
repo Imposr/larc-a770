@@ -1,0 +1,155 @@
+#!/bin/bash
+# victory-a770: runs VIctory Bogdy (its Windows engine, through Proton) on Intel Arc A-series cards with this package's
+# driver and with shaders made for A-series cards.
+#
+#   ./victory-a770 setup --victory DIR [--larp-on-arc DIR]
+#                                   DIR: Victory's unpacked release folder (victory-amd.exe, linux/, scripts/).
+#                                   --larp-on-arc: where the A-series shaders come from (needed the first time)
+#   ./victory-a770 prepare          Victory's own preparation of shaders and pipelines (about half an hour)
+#   ./victory-a770 play [--now | --prepare | --prepare-all]
+#                                   start the game; in a terminal it first asks whether to prepare shaders
+#   ./victory-a770 stop             close the game
+#
+# Victory's folder is only read. What this script writes is in this folder: victory/ (settings.env, shaders) and
+# state/victory/ (Proton prefix, saves, caches, logs); Victory's own play script also notes the game folder in
+# ~/.config/victory-bogdy/. GAME=<the game folder> if it is not the one larc or Victory knows.
+set -u
+HERE=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)
+ME=${LARC_A770_USER_HOME:-$HOME}
+V=$HERE/victory; SV=$HERE/state/victory; DRIVER=$HERE/driver/libvulkan_intel.so; ICD=$HERE/driver/icd.json
+say() { printf '%s\n' "$*"; }
+die() { printf 'victory-a770: %s\n' "$*" >&2; exit 1; }
+windows() { local p; p=$(readlink -f -- "$1"); printf 'Z:%s' "${p//\//\\}"; }
+
+game_dir() {
+  local g=${GAME:-}
+  [ -n "$g" ] || g=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("game_dir", ""))' "$ME/.config/larc/launcher.json" 2>/dev/null)
+  [ -n "$g" ] || [ ! -f "$ME/.config/victory-bogdy/game-folder.txt" ] || g=$(head -1 "$ME/.config/victory-bogdy/game-folder.txt")
+  [ -n "$g" ] || die "no game folder: start with GAME=/path/to/the/game (the folder with game_scarlett_master.exe)"
+  [ -f "$g/game_scarlett_master.exe" ] || die "$g is not the game folder (no game_scarlett_master.exe)"
+  printf '%s\n' "$g"
+}
+
+victory_dir() {
+  local d; d=$(cat "$V/victory-folder.txt" 2>/dev/null) || die "run ./victory-a770 setup --victory DIR first"
+  [ -f "$d/victory-amd.exe" ] && [ -f "$d/linux/play.sh" ] || die "Victory's folder $d is gone: run setup again"
+  printf '%s\n' "$d"
+}
+
+running() { pgrep -f 'victory-amd\.exe' > /dev/null; }
+
+# A-series shaders, Victory's own replacements first: they are made for its engine. The water shader 5dc3b25986622949
+# stays out: on the A770 it hung the card in 7 of 8 larc tests.
+join_shaders() {
+  local vd=$1 f b h n=0
+  rm -rf "$V/shader-replace"; mkdir -p "$V/shader-replace"
+  cp -r "$vd/shader-replace/." "$V/shader-replace/"
+  local have; have=$(ls "$vd/shader-replace" | sed 's/\..*//' | sort -u)
+  for f in "$V/arc"/*.dxil "$V/arc"/*.views "$V/arc"/*.interface; do
+    [ -f "$f" ] || continue; b=$(basename "$f"); h=${b%%.*}
+    [ "$h" != 5dc3b25986622949 ] || continue
+    grep -qxF "$h" <<< "$have" && continue
+    cp "$f" "$V/shader-replace/"; n=$((n + 1))
+  done
+  say "shaders: Victory's own $(ls "$vd"/shader-replace/*.dxil | wc -l), plus $n files made for A-series cards"
+}
+
+setup() {
+  local vd="" loa="" lib f
+  while [ $# -gt 0 ]; do case "$1" in
+    --victory) [ $# -gt 1 ] || die "--victory needs a folder"; vd=$(readlink -f -- "$2"); shift 2 ;;
+    --larp-on-arc) [ $# -gt 1 ] || die "--larp-on-arc needs a folder"; loa=$(readlink -f -- "$2"); shift 2 ;;
+    *) die "unknown option $1" ;; esac; done
+  [ -n "$vd" ] || vd=$(cat "$V/victory-folder.txt" 2>/dev/null) || die "give Victory's folder: ./victory-a770 setup --victory DIR"
+  [ -f "$vd/victory-amd.exe" ] && [ -f "$vd/linux/play.sh" ] && [ -d "$vd/shader-replace" ] ||
+    die "$vd is not Victory's release folder (victory-amd.exe, linux/play.sh, shader-replace/)"
+  [ -f "$DRIVER" ] || die "driver/libvulkan_intel.so is missing: take it from the release archive or run ./build-driver.sh"
+  ! ldd "$DRIVER" 2>&1 | grep -q 'not found' || die "the ready-made driver does not fit this system, run ./build-driver.sh instead"
+  printf '{ "ICD": { "api_version": "1.4.363", "library_path": "%s" }, "file_format_version": "1.0.1" }\n' "$DRIVER" > "$ICD"
+  mkdir -p "$V" "$SV"; printf '%s\n' "$vd" > "$V/victory-folder.txt"
+  say "victory: $vd ($(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("commit", "?"))' "$vd/build-info.json" 2>/dev/null))"
+  command -v umu-run > /dev/null || say "         umu-run is missing: install umu-launcher, Victory starts through it"
+  [ -f "$vd/d3dcompiler_47.dll" ] || say "         Microsoft's shader compiler is missing: run  bash $vd/linux/setup.sh --install-compiler"
+  f=$(game_dir) || exit 1; say "game:    $f"
+  if [ -n "$loa" ]; then
+    for f in "$loa" "$loa/shader-replace" "$loa/larp-intel-arc/shader-replace"; do ls "$f"/*.compute.dxil > /dev/null 2>&1 && { lib=$f; break; }; done
+    [ -n "${lib:-}" ] || die "no compiled shaders (shader-replace/*.compute.dxil) in $loa"
+    rm -rf "$V/arc"; mkdir -p "$V/arc"; cp "$lib"/*.dxil "$lib"/*.views "$lib"/*.interface "$V/arc/" 2> /dev/null
+    say "shaders: $(ls "$V"/arc/*.dxil | wc -l) from Larp On Arc, made for A-series cards; making three more from your own game folder"
+    python3 -I "$HERE/own-shaders.py" "$(game_dir)" "$loa" "$V/arc" "$SV/translate" || say "         Victory refuses those three on A-series cards without them. Install wine and run this setup again."
+  elif [ ! -d "$V/arc" ]; then
+    die "the first setup needs the A-series shaders: ./victory-a770 setup --victory DIR --larp-on-arc DIR"
+  fi
+  join_shaders "$vd"
+  if [ ! -f "$V/settings.env" ]; then
+    { say "# Settings for VIctory Bogdy on this card, one NAME=value per line (BOGDY_*, VICTORY_*, PROTONPATH=...)."
+      say "# Pipelines are made when first drawn, from the second start on (Victory's own choice for small cards)."
+      say "BOGDY_PIPELINE_FAMILY=1"; say "BOGDY_PIPELINE_HOLD=drawn"
+      say "# Frame generation off: on Intel cards Victory gives it no picture without the interface (titles and subtitles"
+      say "# glitch in cutscenes), and each generated picture costs about 40 ms here. Delete this line to have it back."
+      say "BOGDY_FRAME_GENERATION=off"; } > "$V/settings.env"
+    say "options: victory/settings.env written"
+  else say "options: victory/settings.env kept"; fi
+  say "Next: ./victory-a770 prepare, then ./victory-a770 play"
+}
+
+# The environment for Victory's own linux/play.sh, with this package's driver and folders.
+load_env() {
+  local vd l p; vd=$(victory_dir) || exit 1; G=$(game_dir) || exit 1
+  [ -f "$ICD" ] && [ -d "$V/shader-replace" ] || die "run ./victory-a770 setup first"
+  export VK_DRIVER_FILES=$ICD VK_ICD_FILENAMES=$ICD MESA_SHADER_CACHE_DIR=$SV/mesa-cache MESA_SHADER_CACHE_MAX_SIZE=16G
+  export VICTORY_LINUX_DATA=$SV VICTORY_LINUX_CACHE=$SV/cache VICTORY_LINUX_PREFIX=$SV/proton VICTORY_LINUX_LOGS=$SV/logs
+  export VICTORY_GAME_DIR=$G BOGDY_SHADER_REPLACE; BOGDY_SHADER_REPLACE=$(windows "$V/shader-replace")
+  while IFS= read -r l; do case "$l" in ''|'#'*) ;; *=*) export "$l" ;; esac; done < "$V/settings.env"
+  mkdir -p "$SV/mesa-cache" "$SV/logs"
+  for p in "$HERE" "$G"; do case $p in /home/*|/usr/*|/tmp/*) ;; *) export PRESSURE_VESSEL_FILESYSTEMS_RW="${PRESSURE_VESSEL_FILESYSTEMS_RW:+$PRESSURE_VESSEL_FILESYSTEMS_RW:}$p" ;; esac; done
+  PLAY=$vd/linux/play.sh
+}
+
+# Victory as a program of its own, at most 80% of the memory
+run_victory() {
+  local mem; mem=$(awk '/MemTotal/ {printf "%d", $2 / 1048576 * 0.8}' /proc/meminfo)
+  local -a scope=(); systemd-run --user --scope --quiet true 2> /dev/null && scope=(systemd-run --user --scope --quiet -p "MemoryMax=${mem}G")
+  "${scope[@]}" bash "$PLAY" "$@"
+}
+
+prepare() {
+  ! running || die "Victory is running: ./victory-a770 stop"
+  ( load_env; run_victory --prepare ) || die "the preparation failed, see $SV/logs"
+}
+
+play() {
+  ! running || die "Victory is running already"
+  local how=ask k=""
+  case "${1:-}" in '') ;; --now) how=now ;; --prepare) how=missing ;; --prepare-all) how=all ;; *) die "unknown option $1 (--now, --prepare or --prepare-all)" ;; esac
+  ( load_env ) || exit 1
+  if [ "$how" = ask ]; then
+    how=now
+    if [ -t 0 ] && [ -t 1 ]; then
+      say "Before the game starts:  Enter  play now"
+      say "                         p      prepare first, only the shaders that are missing (quick when none are)"
+      say "                         a      prepare all shaders again from the start (about half an hour; saves and settings stay)"
+      read -r -s -n 1 -t 15 -p "Your choice, or the game starts in 15 s: " k || true; echo
+      case "$k" in p | P) how=missing ;; a | A) how=all ;; esac
+    fi
+  fi
+  if [ "$how" = all ]; then
+    say "deleting the made pipelines and the driver's shader cache"
+    rm -rf -- "$SV/cache/bogdy-cache/pipelines" "$SV/mesa-cache"
+  fi
+  [ "$how" = now ] || prepare
+  local l=$SV/logs/start-$(date +%Y%m%d-%H%M%S).out; mkdir -p "$SV/logs"
+  ( load_env; setsid -f bash -c "$(declare -f run_victory); PLAY='$PLAY' run_victory" > "$l" 2>&1 < /dev/null )
+  say "starting, logs in $SV/logs"
+  say "The first start shows the title's account and privacy screens, and makes every pipeline before the game takes input."
+  say "Close it with Super+Q or your desktop's close key, or with ./victory-a770 stop"
+}
+
+case "${1:-}" in
+  setup) shift; setup "$@" ;;
+  prepare) shift; prepare ;;
+  play) shift; play "$@" ;;
+  stop) if running; then pkill -f 'victory-amd\.exe'; say "closing"; else say "Victory is not running"; fi ;;
+  _run) shift; load_env; run_victory "$@" ;;  # in the foreground, for example inside gamescope
+  *) sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//' ;;
+esac

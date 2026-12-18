@@ -1,12 +1,13 @@
 # larc on Intel Arc A-series
 
 [larc](https://git.gtahub.st/Ritchietos/larc-linux) runs an Xbox Series title natively on Linux and is developed on an Arc
-B570. On an A770 it stops with "unsupported GPU". This repository makes **larc 1.6.0 run on an Arc A770**, with a patched
+B570. On an A770 it stops with "unsupported GPU". This repository makes **larc 1.7.3 run on an Arc A770**, with a patched
 copy of Mesa's Vulkan driver and a start script. larc itself is not changed.
 
-**Status: it runs, but slowly.** The world loads and looks right. 0.1.0 was played for 15 minutes without a crash or a GPU hang;
-0.2.0 and 0.2.1 have only run in tests of a few minutes each so far. Expect 10 to 13 real frames a second at 1080p output, and
-twice that on the screen with frame generation (0.2.1 is as fast as 0.2.0 on a 16 GB card):
+**Status: it runs, but slowly.** The world loads and looks right. 0.1.0 was played for 15 minutes without a crash or a GPU hang,
+0.2.x for over an hour. Expect 10 to 13 real frames a second at 1080p output, and twice that on the screen with frame
+generation. With larc 1.7.3 (0.3.0) the speed is the same as with 1.6.0 or a little higher, with fewer long pauses and about
+360 MB less video memory:
 
 | Place in larc's benchmark | 0.1.0 | 0.2.0 | 0.2.0, preset low |
 | --- | --- | --- | --- |
@@ -23,7 +24,7 @@ There are no game files here. As with larc, you bring your own copy of the game 
 - An Arc A-series card. Only the **A770 16 GB** was tested. The patches are switched on for the whole A-series.
   Cards with 8 GB (A750, A580) were only imitated, by making the A770 count just 8 GB: since 0.2.1 the game then keeps about
   2 GB in your system memory instead and runs about 7% slower than with 16 GB. Reports from real 8 GB cards are welcome.
-- larc 1.6.0, started once so that it has unpacked itself and knows your game folder.
+- larc 1.7.3, started once so that it has unpacked itself and knows your game folder. (larc 1.6.0 works with 0.2.1.)
 - The release folder of [Larp On Arc](https://git.gtahub.st/ArcVI/larp-on-arc) (ver19 was used). Its ray tracing shaders
   are made for A-series cards, larc's are not.
 - `wine` (or `umu-run`), used once for a few seconds: setup runs Larp On Arc's translator with it to make three shaders from
@@ -58,12 +59,49 @@ first loading screen, where the game adds its world materials. Both are kept for
 - **Saves** are in `state/.local/share/nativ64`, separate from larc's own.
 - larc's own Play button does not use this driver and still refuses the card.
 
+Coming from 0.2.1: update larc to 1.7.3 and start its own launcher once, so that it unpacks the new version. Then unpack
+this archive over the old folder (`tar -xzf larc-a770-0.3.0-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`) and
+run `./larc-a770 setup --larp-on-arc /path/to/Larp-On-Arc` again: it adds larc 1.7.3's new shader forms (faster ray tracing
+on Intel, the shadow tile fix). No new `prepare` is needed: the driver keeps the build ID of 0.2.1, because the code it makes
+for the card is the same (it is the same driver file). larc 1.7.3 itself changed about ten pipelines: press `p` when
+`./larc-a770 play` asks, which makes them in seconds.
+
 Coming from 0.2.0: unpack the new archive over the old folder (`tar -xzf larc-a770-0.2.1-linux-x86_64.tar.gz
 --strip-components=1 -C OLD_FOLDER`) and run `./larc-a770 setup` once (it adds two tested lines to `settings.env`). No new
 `prepare` is needed: the driver keeps the build ID of 0.2.0, because the code it makes for the card is the same.
 
 Coming from 0.1.0: unpack the same way and run the same three commands again. Your saves stay, and only the pipelines that
 changed are made again.
+
+## VIctory Bogdy
+
+The same driver also runs [VIctory Bogdy](https://git.victorybogdy.com/victory-bogdy/victory-bogdy) (V2.5.0 tested), whose
+Windows engine starts through Proton. Download and unpack Victory's release yourself, then:
+
+```bash
+./victory-a770 setup --victory /path/to/Victory --larp-on-arc /path/to/Larp-On-Arc
+./victory-a770 prepare        # Victory's own preparation: about half an hour the first time
+./victory-a770 play           # asks first whether to prepare, like ./larc-a770 play
+```
+
+- You need `umu-run` (umu-launcher) and a Proton (Victory picks GE-Proton by itself), and Microsoft's shader compiler in
+  Victory's folder: `bash /path/to/Victory/linux/setup.sh --install-compiler`.
+- On A-series cards six of Victory's compute shaders cannot be made. Setup joins Victory's own replacement shaders with
+  the A-series ones from Larp On Arc and your game folder (the same three that larc gets), so all of them are made except
+  the water shader `5dc3b25986622949`, which stays out as with larc.
+- The first start shows the title's account, privacy and terms screens; whether to accept them is up to you. It then
+  makes every pipeline (about half an hour) before the game takes input. From the second start, pipelines are made when
+  they are first drawn.
+- `victory/settings.env` holds this package's switches for Victory; Victory's F10 menu works as usual. Saves, the
+  Proton prefix and caches are in `state/victory`, separate from Victory's own launcher.
+- Tested in the world for about 15 minutes without a card error, plus the game's opening. On the same opening as larc
+  (Series S, 720p drawn, frame generation off) Victory made 11.5 real frames a second, larc 1.7.3 16.5.
+- **Frame generation makes text glitchy in cutscenes** on Intel cards: Victory hands the interface-free picture to frame
+  generation only on AMD cards, so titles and subtitles are pulled along in the generated pictures. Frame generation also
+  costs about 40 ms of card time per generated picture here. Turn it off in Victory's F10 menu (or
+  `BOGDY_FRAME_GENERATION=off`, which setup puts in `victory/settings.env`) for clean text and more real frames.
+- Victory keeps its view heap at 1,000,000 views on this card (views past slot 606,782 read an empty one); that is
+  Victory's own choice, the driver would allow more.
 
 ## Graphics settings
 
