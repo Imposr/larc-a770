@@ -1,0 +1,159 @@
+#!/bin/bash
+# vodka-a770: runs VODKA (a Windows fork of larp, through Proton) on Intel Arc A-series cards with this package's driver
+# and with shaders made for A-series cards.
+#
+#   ./vodka-a770 setup --vodka DIR [--larp-on-arc DIR]
+#                                   DIR: VODKA's unpacked Linux release folder (vodka.exe, linux/, shader-replace/).
+#                                   --larp-on-arc: where the A-series shaders come from (needed the first time,
+#                                   unless ./victory-a770 setup already collected them)
+#   ./vodka-a770 prepare            VODKA's own full preparation of shaders and pipelines (about 20 minutes)
+#   ./vodka-a770 play [--now | --prepare | --prepare-all]
+#                                   start the game; in a terminal it first asks whether to prepare shaders
+#   ./vodka-a770 stop               close the game
+#
+# VODKA's folder is only read. What this script writes is in this folder: vodka/ (settings.env, shaders) and
+# state/vodka/ (Proton prefix, saves, caches, logs). GAME=<the game folder> if it is not the one larc knows.
+set -u
+HERE=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)
+ME=${LARC_A770_USER_HOME:-$HOME}
+V=$HERE/vodka; SV=$HERE/state/vodka; DRIVER=$HERE/driver/libvulkan_intel.so; ICD=$HERE/driver/icd.json
+say() { printf '%s\n' "$*"; }
+die() { printf 'vodka-a770: %s\n' "$*" >&2; exit 1; }
+
+game_dir() {
+  local g=${GAME:-}
+  [ -n "$g" ] || g=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("game_dir", ""))' "$ME/.config/larc/launcher.json" 2>/dev/null)
+  [ -n "$g" ] || die "no game folder: start with GAME=/path/to/the/game (the folder with game_scarlett_master.exe)"
+  [ -f "$g/game_scarlett_master.exe" ] || die "$g is not the game folder (no game_scarlett_master.exe)"
+  printf '%s\n' "$g"
+}
+
+vodka_dir() {
+  local d; d=$(cat "$V/vodka-folder.txt" 2>/dev/null) || die "run ./vodka-a770 setup --vodka DIR first"
+  [ -f "$d/vodka.exe" ] && [ -f "$d/linux/run.sh" ] || die "VODKA's folder $d is gone: run setup again"
+  printf '%s\n' "$d"
+}
+
+# the game itself: a process whose program (first argument) is vodka.exe, not one that only mentions it
+game_pids() { local p a; for p in $(pgrep -f 'vodka'); do a=$(tr '\0' '\n' < "/proc/$p/cmdline" 2> /dev/null | head -1); case "$a" in *vodka.exe) echo "$p" ;; esac; done; }
+running() { [ -n "$(game_pids)" ]; }
+
+# A-series shaders, VODKA's own replacements first: they are made for its engine. The water shader 5dc3b25986622949
+# stays out: on the A770 it hung the card in 7 of 8 larc tests.
+join_shaders() {
+  local vd=$1 f b h n=0
+  rm -rf "$V/shader-replace"; mkdir -p "$V/shader-replace"
+  cp -r "$vd/shader-replace/." "$V/shader-replace/"
+  local have; have=$(ls "$vd/shader-replace" | sed 's/\..*//' | sort -u)
+  for f in "$V/arc"/*.dxil "$V/arc"/*.views "$V/arc"/*.interface; do
+    [ -f "$f" ] || continue; b=$(basename "$f"); h=${b%%.*}
+    [ "$h" != 5dc3b25986622949 ] || continue
+    grep -qxF "$h" <<< "$have" && continue
+    cp "$f" "$V/shader-replace/"; n=$((n + 1))
+  done
+  say "shaders: VODKA's own $(ls "$vd"/shader-replace/*.dxil | wc -l), plus $n files made for A-series cards"
+}
+
+setup() {
+  local vd="" loa="" lib f
+  while [ $# -gt 0 ]; do case "$1" in
+    --vodka) [ $# -gt 1 ] || die "--vodka needs a folder"; vd=$(readlink -f -- "$2"); shift 2 ;;
+    --larp-on-arc) [ $# -gt 1 ] || die "--larp-on-arc needs a folder"; loa=$(readlink -f -- "$2"); shift 2 ;;
+    *) die "unknown option $1" ;; esac; done
+  [ -n "$vd" ] || vd=$(cat "$V/vodka-folder.txt" 2>/dev/null) || die "give VODKA's folder: ./vodka-a770 setup --vodka DIR"
+  [ -f "$vd/vodka.exe" ] && [ -f "$vd/linux/run.sh" ] && [ -d "$vd/shader-replace" ] ||
+    die "$vd is not VODKA's Linux release folder (vodka.exe, linux/run.sh, shader-replace/)"
+  [ -f "$DRIVER" ] || die "driver/libvulkan_intel.so is missing: take it from the release archive or run ./build-driver.sh"
+  ! ldd "$DRIVER" 2>&1 | grep -q 'not found' || die "the ready-made driver does not fit this system, run ./build-driver.sh instead"
+  printf '{ "ICD": { "api_version": "1.4.363", "library_path": "%s" }, "file_format_version": "1.0.1" }\n' "$DRIVER" > "$ICD"
+  mkdir -p "$V" "$SV"; printf '%s\n' "$vd" > "$V/vodka-folder.txt"
+  say "vodka:   $vd ($(sed -n '1,40s/^## \[*v\{0,1\}\([0-9][0-9.]*\).*/\1/p' "$vd/CHANGELOG.md" 2>/dev/null | head -1))"
+  command -v umu-run > /dev/null || say "         umu-run is missing: install umu-launcher, VODKA starts through it"
+  [ -f "$vd/d3dcompiler_47.dll" ] || say "         Microsoft's shader compiler is missing: run  bash $vd/linux/setup.sh --install-compiler"
+  f=$(game_dir) || exit 1; say "game:    $f"
+  if [ -n "$loa" ]; then
+    for f in "$loa" "$loa/shader-replace" "$loa/larp-intel-arc/shader-replace"; do ls "$f"/*.compute.dxil > /dev/null 2>&1 && { lib=$f; break; }; done
+    [ -n "${lib:-}" ] || die "no compiled shaders (shader-replace/*.compute.dxil) in $loa"
+    rm -rf "$V/arc"; mkdir -p "$V/arc"; cp "$lib"/*.dxil "$lib"/*.views "$lib"/*.interface "$V/arc/" 2> /dev/null
+    say "shaders: $(ls "$V"/arc/*.dxil | wc -l) from Larp On Arc, made for A-series cards; making three more from your own game folder"
+    python3 -I "$HERE/own-shaders.py" "$(game_dir)" "$loa" "$V/arc" "$SV/translate" || say "         VODKA refuses those three on A-series cards without them. Install wine and run this setup again."
+  elif [ ! -d "$V/arc" ] && [ -d "$HERE/victory/arc" ]; then
+    mkdir -p "$V/arc"; cp "$HERE/victory/arc/." "$V/arc/" -r; say "shaders: the A-series set that ./victory-a770 setup collected"
+  elif [ ! -d "$V/arc" ]; then
+    die "the first setup needs the A-series shaders: ./vodka-a770 setup --vodka DIR --larp-on-arc DIR"
+  fi
+  join_shaders "$vd"
+  if [ ! -f "$V/settings.env" ]; then
+    { say "# Settings for VODKA on this card, one NAME=value per line (LARP_*, PROTONPATH=..., VODKA_CONSOLE=series-s|series-x)."
+      say "# The driver's combining of small submissions off for VODKA only: with it, the card hung in VODKA's first world"
+      say "# frames in testing (larc and Victory keep it)."
+      say "ANV_COALESCE=0"
+      say "# Frame generation off, as VODKA's own guide advises for a first start."
+      say "LARP_FRAME_GENERATION=off"
+      say "# Series S, the lighter console profile, as tested."
+      say "VODKA_CONSOLE=series-s"; } > "$V/settings.env"
+    say "options: vodka/settings.env written"
+  else say "options: vodka/settings.env kept"; fi
+  say "Next: ./vodka-a770 prepare, then ./vodka-a770 play"
+}
+
+# The environment for VODKA's own linux/run.sh, with this package's driver and folders.
+load_env() {
+  local vd l p; vd=$(vodka_dir) || exit 1; G=$(game_dir) || exit 1
+  [ -f "$ICD" ] && [ -d "$V/shader-replace" ] || die "run ./vodka-a770 setup first"
+  export VK_DRIVER_FILES=$ICD VK_ICD_FILENAMES=$ICD MESA_SHADER_CACHE_DIR=$SV/mesa-cache MESA_SHADER_CACHE_MAX_SIZE=16G
+  export LARP_LINUX_DATA=$SV/data LARP_LINUX_CACHE=$SV/cache WINEPREFIX=$SV/proton LARP_SHADER_REPLACE=$V/shader-replace
+  VODKA_CONSOLE=series-s
+  while IFS= read -r l; do case "$l" in ''|'#'*) ;; *=*) export "$l" ;; esac; done < "$V/settings.env"
+  mkdir -p "$SV/mesa-cache" "$SV/logs" "$SV/data" "$SV/cache" "$SV/proton"
+  for p in "$HERE" "$G"; do case $p in /home/*|/usr/*|/tmp/*) ;; *) export PRESSURE_VESSEL_FILESYSTEMS_RW="${PRESSURE_VESSEL_FILESYSTEMS_RW:+$PRESSURE_VESSEL_FILESYSTEMS_RW:}$p" ;; esac; done
+  RUN=$vd/linux/run.sh
+}
+
+# VODKA as a program of its own, at most 80% of the memory
+run_vodka() {
+  local mem; mem=$(awk '/MemTotal/ {printf "%d", $2 / 1048576 * 0.8}' /proc/meminfo)
+  local -a scope=(); systemd-run --user --scope --quiet true 2> /dev/null && scope=(systemd-run --user --scope --quiet -p "MemoryMax=${mem}G")
+  "${scope[@]}" bash "$RUN" "$@"
+}
+
+prepare() {
+  ! running || die "VODKA is running: ./vodka-a770 stop"
+  ( load_env; run_vodka --prepare full "$G" ) || die "the preparation failed, see the output above"
+}
+
+play() {
+  ! running || die "VODKA is running already"
+  local how=ask k=""
+  case "${1:-}" in '') ;; --now) how=now ;; --prepare) how=missing ;; --prepare-all) how=all ;; *) die "unknown option $1 (--now, --prepare or --prepare-all)" ;; esac
+  ( load_env ) || exit 1
+  if [ "$how" = ask ]; then
+    how=now
+    if [ -t 0 ] && [ -t 1 ]; then
+      say "Before the game starts:  Enter  play now"
+      say "                         p      prepare first, only the shaders that are missing (quick when none are)"
+      say "                         a      prepare all shaders again from the start (about 20 minutes; saves and settings stay)"
+      read -r -s -n 1 -t 15 -p "Your choice, or the game starts in 15 s: " k || true; echo
+      case "$k" in p | P) how=missing ;; a | A) how=all ;; esac
+    fi
+  fi
+  if [ "$how" = all ]; then
+    say "deleting the made pipelines and the driver's shader cache"
+    rm -rf -- "$SV/cache/pipelines" "$SV/mesa-cache"
+  fi
+  [ "$how" = now ] || prepare
+  local l=$SV/logs/play-$(date +%Y%m%d-%H%M%S).log; mkdir -p "$SV/logs"
+  ( load_env; setsid -f bash -c "$(declare -f run_vodka); RUN='$RUN' run_vodka '$G' -- --console '$VODKA_CONSOLE'" > "$l" 2>&1 < /dev/null )
+  say "starting, log: $l"
+  say "The first start makes every pipeline (about 60,000) before the game takes input; the title's own account and privacy"
+  say "screens may come first. Close it with Super+Q or your desktop's close key, or with ./vodka-a770 stop"
+}
+
+case "${1:-}" in
+  setup) shift; setup "$@" ;;
+  prepare) shift; prepare ;;
+  play) shift; play "$@" ;;
+  stop) if running; then kill $(game_pids); say "closing"; else say "VODKA is not running"; fi ;;
+  _run) shift; load_env; run_vodka "$G" -- --console "$VODKA_CONSOLE" "$@" ;;  # in the foreground, for example inside gamescope
+  *) sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//' ;;
+esac

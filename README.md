@@ -1,13 +1,14 @@
 # larc on Intel Arc A-series
 
 [larc](https://git.gtahub.st/Ritchietos/larc-linux) runs an Xbox Series title natively on Linux and is developed on an Arc
-B570. On an A770 it stops with "unsupported GPU". This repository makes **larc 1.7.3 run on an Arc A770**, with a patched
+B570. On an A770 it stops with "unsupported GPU". This repository makes **larc 1.7.9.3 run on an Arc A770**, with a patched
 copy of Mesa's Vulkan driver and a start script. larc itself is not changed.
 
 **Status: it runs, but slowly.** The world loads and looks right. 0.1.0 was played for 15 minutes without a crash or a GPU hang,
 0.2.x for over an hour. Expect 10 to 13 real frames a second at 1080p output, and twice that on the screen with frame
-generation. With larc 1.7.3 (0.3.0) the speed is the same as with 1.6.0 or a little higher, with fewer long pauses and about
-360 MB less video memory:
+generation. larc 1.7.9.3 (0.4.0) runs at the same speed as 1.7.3, with larc's fixes for crashes in long sessions. On the
+game's opening after New Game (Series S, 720p drawn, frame generation off) it made 17.0 real frames a second, 17.7 with the
+lower ray tracing settings under "Graphics settings". In larc's benchmark with older versions:
 
 | Place in larc's benchmark | 0.1.0 | 0.2.0 | 0.2.0, preset low |
 | --- | --- | --- | --- |
@@ -24,7 +25,8 @@ There are no game files here. As with larc, you bring your own copy of the game 
 - An Arc A-series card. Only the **A770 16 GB** was tested. The patches are switched on for the whole A-series.
   Cards with 8 GB (A750, A580) were only imitated, by making the A770 count just 8 GB: since 0.2.1 the game then keeps about
   2 GB in your system memory instead and runs about 7% slower than with 16 GB. Reports from real 8 GB cards are welcome.
-- larc 1.7.3, started once so that it has unpacked itself and knows your game folder. (larc 1.6.0 works with 0.2.1.)
+- larc 1.7.9.3, started once so that it has unpacked itself and knows your game folder. (larc 1.7.3 works with 0.3.0,
+  1.6.0 with 0.2.1.)
 - The release folder of [Larp On Arc](https://git.gtahub.st/ArcVI/larp-on-arc) (ver19 was used). Its ray tracing shaders
   are made for A-series cards, larc's are not.
 - `wine` (or `umu-run`), used once for a few seconds: setup runs Larp On Arc's translator with it to make three shaders from
@@ -58,6 +60,13 @@ first loading screen, where the game adds its world materials. Both are kept for
 - **For another monitor**, change `NATIV64_OUTPUT` in `settings.env`. That file was taken over from your last start in larc.
 - **Saves** are in `state/.local/share/nativ64`, separate from larc's own.
 - larc's own Play button does not use this driver and still refuses the card.
+
+Coming from 0.3.0: update larc to 1.7.9.3 and start its own launcher once, so that it unpacks the new version. Then unpack
+this archive over the old folder (`tar -xzf larc-a770-0.4.0-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`) and
+run `./larc-a770 setup --larp-on-arc /path/to/Larp-On-Arc` again, for larc 1.7.9.3's changed shader forms. No new `prepare` is
+needed for the driver: it keeps the build ID of 0.3.0, because the code it makes for the card is the same (it is the same
+driver file). **larc 1.7.9.3 itself changed its shaders** ("shaders do a little less work"), so press `p` once when
+`./larc-a770 play` asks: it makes larc's new pipelines, about 25 minutes on a 6-core processor. Your saves stay.
 
 Coming from 0.2.1: update larc to 1.7.3 and start its own launcher once, so that it unpacks the new version. Then unpack
 this archive over the old folder (`tar -xzf larc-a770-0.3.0-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`) and
@@ -103,6 +112,24 @@ Windows engine starts through Proton. Download and unpack Victory's release your
 - Victory keeps its view heap at 1,000,000 views on this card (views past slot 606,782 read an empty one); that is
   Victory's own choice, the driver would allow more.
 
+## VODKA
+
+[VODKA](https://git.gtahub.st/github/skuza-oss--vodka) 0.7.7, another fork of larp for Windows, runs the same way through
+Proton with `vodka-a770`. Download and unpack VODKA's Linux release yourself, then:
+
+```bash
+./vodka-a770 setup --vodka /path/to/vodka --larp-on-arc /path/to/Larp-On-Arc   # or without --larp-on-arc after victory-a770 setup
+./vodka-a770 prepare        # VODKA's own preparation: about 20 minutes
+./vodka-a770 play           # the first start makes about 60,000 pipelines before the game takes input
+./vodka-a770 stop
+```
+
+- Needs `umu-run` and Microsoft's shader compiler in VODKA's folder: `bash /path/to/vodka/linux/setup.sh --install-compiler`.
+- `vodka/settings.env` turns the driver's combining of small submissions off for VODKA only (`ANV_COALESCE=0`): with it, the
+  card hung in VODKA's first world frames. larc and Victory keep it. Frame generation is off and the console is Series S.
+- On the same opening VODKA made 11.9 real frames a second (larc 1.7.3 16.5, Victory 11.5).
+- Saves, Proton prefix and caches are in `state/vodka`, separate from VODKA's own.
+
 ## Graphics settings
 
 Press **F10** in the game for larp's settings menu. Most changes show at once, and the menu says which ones wait for the next
@@ -113,6 +140,15 @@ start. The same settings from outside the game:
 ./larc-a770 set water_quality low
 ./larc-a770 set render 576           # the height the game draws at before XeSS: 576, 720, 864 or 1080
 ./larc-a770 preset low               # larc's presets: low, medium, high
+```
+
+Lower ray tracing gave about 4% more on the A770 (17.0 to 17.7 real frames a second, 1% low 11.2 to 12.1), and the detail
+rows at low gave almost nothing (17.2): most of a frame here does not depend on the settings. The lower ray tracing:
+
+```bash
+for s in "rt_directional_shadows low" "rt_local_shadows low" "rt_lod_light_shadows off" "rt_dynamic_shadows off" \
+         "bvh_quality low" "subsurface_scatter_quality low" "ssro_sample_count 1" "volumetrics_lighting_quality low"; do
+  ./larc-a770 set $s; done
 ```
 
 Two values are refused here, so leave them alone in the menu too: `global_illumination_quality low` crashes the game, and

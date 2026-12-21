@@ -103,7 +103,7 @@ setup() {
   say "driver:  $DRIVER"
   [ -x "$LARC/nativ64/target/larp/release/nativ64-run" ] || die "larc is not in $LARC: start larc once so that it unpacks itself, or set LARC="
   x=$(sed -n 's/^version: //p' "$LARC/PAYLOAD-ID" 2>/dev/null | head -1); say "larc:    ${x:-unknown version} in $LARC"
-  [ "$x" = 1.7.3 ] || say "         only larc 1.7.3 was tested (start larc's own launcher once to update it)"
+  [ "$x" = 1.7.9.3 ] || say "         only larc 1.7.9.3 was tested (start larc's own launcher once to update it)"
   f=$(game_dir) || exit 1; say "game:    $f"
   if [ ! -f "$HERE/settings.env" ]; then
     env=$(ls -t "$ME"/.local/state/nativ64-launcher/victory-world-*/run.env 2>/dev/null | head -1)
@@ -126,6 +126,10 @@ setup() {
       say "# vanish and was 4% slower), and compute pipelines are made when first used (700 MB less video memory at the same speed)."
       say "LARP_QUAD_VARIANT_STRICT=0"; say "LARP_DEFER_CACHED_COMPUTE=1"; } >> "$HERE/settings.env"
     say "options: LARP_QUAD_VARIANT_STRICT=0 and LARP_DEFER_CACHED_COMPUTE=1 added at the end of settings.env"
+  fi
+  if grep -q '^NATIV64_CONSOLE_MODE=series-x' "$HERE/settings.env"; then
+    say "         settings.env asks for Series X (larc 1.7.9 picks it on cards with 10 GB or more). Series S is what was"
+    say "         tested on the A770; for it, change that line to NATIV64_CONSOLE_MODE=series-s"
   fi
   x=$LARC/nativ64/target/shader-replace
   if [ -n "$loa" ]; then

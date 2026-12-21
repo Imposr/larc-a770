@@ -36,7 +36,9 @@ victory_dir() {
   printf '%s\n' "$d"
 }
 
-running() { pgrep -f 'victory-amd\.exe' > /dev/null; }
+# the game itself: a process whose program (first argument) is victory-amd.exe, not one that only mentions it
+game_pids() { local p a; for p in $(pgrep -f 'victory.amd'); do a=$(tr '\0' '\n' < "/proc/$p/cmdline" 2> /dev/null | head -1); case "$a" in *victory-amd.exe) echo "$p" ;; esac; done; }
+running() { [ -n "$(game_pids)" ]; }
 
 # A-series shaders, Victory's own replacements first: they are made for its engine. The water shader 5dc3b25986622949
 # stays out: on the A770 it hung the card in 7 of 8 larc tests.
@@ -149,7 +151,7 @@ case "${1:-}" in
   setup) shift; setup "$@" ;;
   prepare) shift; prepare ;;
   play) shift; play "$@" ;;
-  stop) if running; then pkill -f 'victory-amd\.exe'; say "closing"; else say "Victory is not running"; fi ;;
+  stop) if running; then kill $(game_pids); say "closing"; else say "Victory is not running"; fi ;;
   _run) shift; load_env; run_victory "$@" ;;  # in the foreground, for example inside gamescope
   *) sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//' ;;
 esac
