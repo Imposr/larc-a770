@@ -16,9 +16,13 @@ for s in plain40 plain100 slm40 slm56 slm100 loop56 loop100; do g=400000; [ "${s
   for m in 0 1; do a=$(date +%s%N); OUT=$m.bin INTEL_LARGE_GRF=$m ./cstest $s.spv 32 $g 1 1 11 > out 2>&1; grep -q '^ok' out || { tail -1 out; bad=1; }; t+=($(( ($(date +%s%N) - a) / 1000000 ))); done
   cmp -s 0.bin 1.bin && r="same result" || { r="DIFFERENT RESULT"; bad=1; }; echo "  $s: ${t[0]} ${t[1]}  $r"
 done
-echo "combined submissions (20,000 small ones in a row that depend on each other; milliseconds: off, on)"
-for k in "0 20000" "1 20000" "2 20000" "3 8000 1" "3 8000 2" "3 8000 3"; do t=()
-  for m in 0 1; do a=$(date +%s%N); ANV_COALESCE=$m timeout 120 ./ordertest $k > out 2>&1; grep -q '^ok' out || { tail -1 out; bad=1; }; t+=($(( ($(date +%s%N) - a) / 1000000 ))); done
-  echo "  $k: ${t[0]} ${t[1]}  $(grep -q '^ok' out && echo ok || echo FAILED)"
+echo "combined submissions (20,000 small ones in a row that depend on each other; milliseconds: off, full, light)"
+for k in "0 20000" "1 20000" "2 20000" "3 8000 1" "3 8000 2" "3 8000 3"; do t=(); r=ok
+  for cfg in "0:full" "1:full" "1:light"; do a=$(date +%s%N)
+    ANV_COALESCE=${cfg%:*} ANV_COALESCE_SYNC=${cfg#*:} timeout 120 ./ordertest $k > out 2>&1
+    grep -q '^ok' out || { tail -1 out; r=FAILED; bad=1; }
+    t+=($(( ($(date +%s%N) - a) / 1000000 )))
+  done
+  echo "  $k: ${t[0]} ${t[1]} ${t[2]}  $r"
 done
 [ $bad = 0 ] && echo "all passed" || { echo "there were failures"; exit 1; }

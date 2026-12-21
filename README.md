@@ -132,9 +132,10 @@ On top of Mesa 26.3.2, for A-series cards:
 | 09 | XeSS ran on its slow general path. | Answers XeSS's questions about the card's matrix units (XMX) and runs Intel's own kernels on them, built once on your PC with Intel's compiler. |
 | 10 | The game hands over more than 1,000 small jobs a second, and each one cost the kernel 0.2 to 0.3 ms. The card often had nothing to do. | Combines waiting jobs into one, with a full flush between them. |
 | 11 | On an 8 GB card (A750, A580) the game wants about 9.5 GB of video memory; the kernel then shuffles memory back and forth or the game stops. | Once the game's own allocations would fill 97% of the card's memory, further ones go to system RAM (read over PCIe, without compression). The driver's own memory stays on the card. `ANV_VRAM_OVERFLOW=<percent>` changes the limit, `0` turns it off. |
+| 12 | Switching the 256-register mode emitted an extra stalling flush before barriers, pipeline switches, and command-buffer ends. | Coalesces those flushes with pending barriers and end-of-buffer flushes, and reuses `flush_pipeline_select`'s existing flush when leaving compute mode. |
+| 13 | Combined submissions used three stalling flushes, forced a switch to `_3D` even between compute buffers, invalidated instruction cache every boundary, and were disabled on the `xe` kernel driver. | Adds `ANV_COALESCE_SYNC=light` (default: preserves compute mode on pure compute boundaries, skips the redundant pre-switch flush on `_3D`, drops I-cache invalidation, and fixes stale pipeline tracking), enables coalescing on `xe`, grows the glue ring to 2 MB with a brief spin before sleeping, and adds `ANV_COALESCE_MAX` (default `128`). |
 
-To compare, put a line in `settings.env`: `INTEL_LARGE_GRF=0` turns 07 off, `ANV_COALESCE=0` turns 10 off. Deleting `xmx/`
-turns 09 off.
+To compare, put a line in `settings.env`: `INTEL_LARGE_GRF=0` turns 07 off, `ANV_COALESCE=0` turns 10/13 off, `ANV_COALESCE_SYNC=full` restores patch 10's original three-flush sync. Deleting `xmx/` turns 09 off.
 
 ## Known gaps
 
