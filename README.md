@@ -61,11 +61,17 @@ first loading screen, where the game adds its world materials. Both are kept for
 - **Saves** are in `state/.local/share/nativ64`, separate from larc's own.
 - larc's own Play button does not use this driver and still refuses the card.
 
+Coming from 0.4.0: unpack this archive over the old folder (`tar -xzf larc-a770-0.4.1-linux-x86_64.tar.gz
+--strip-components=1 -C OLD_FOLDER`). That is all. 0.4.1 fixes one thing: the ready-made driver of 0.4.0 and older does not
+load on systems that have been updated to libdisplay-info 0.4 (`libdisplay-info.so.3` is missing), and the game stops while
+loading. The driver no longer uses that library. No new `prepare` is needed: the driver keeps the build ID of 0.4.0, because
+the code it makes for the card is the same. Your saves and settings stay.
+
 Coming from 0.3.0: update larc to 1.7.9.3 and start its own launcher once, so that it unpacks the new version. Then unpack
-this archive over the old folder (`tar -xzf larc-a770-0.4.0-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`) and
+this archive over the old folder (`tar -xzf larc-a770-0.4.1-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`) and
 run `./larc-a770 setup --larp-on-arc /path/to/Larp-On-Arc` again, for larc 1.7.9.3's changed shader forms. No new `prepare` is
-needed for the driver: it keeps the build ID of 0.3.0, because the code it makes for the card is the same (it is the same
-driver file). **larc 1.7.9.3 itself changed its shaders** ("shaders do a little less work"), so press `p` once when
+needed for the driver: it keeps the build ID of 0.3.0, because the code it makes for the card is the same.
+**larc 1.7.9.3 itself changed its shaders** ("shaders do a little less work"), so press `p` once when
 `./larc-a770 play` asks: it makes larc's new pipelines, about 25 minutes on a 6-core processor. Your saves stay.
 
 Coming from 0.2.1: update larc to 1.7.3 and start its own launcher once, so that it unpacks the new version. Then unpack
