@@ -1,0 +1,135 @@
+Generated-by: LLM
+
+--- a/src/intel/vulkan/genX_cmd_buffer.c
++++ b/src/intel/vulkan/genX_cmd_buffer.c
+@@ -4417,8 +4417,6 @@
+       return VK_SUCCESS;
+    }
+ 
+-   genX(cmd_buffer_set_large_grf)(cmd_buffer, false);
+-
+    /* Flush L1/L2 caches before ending the command buffer. Some applications
+     * like Llama.cpp seems to rely on this.
+     *
+@@ -4448,6 +4446,9 @@
+       }
+    }
+ 
++   /* Reset after queueing end-of-buffer flush bits so the flush runs once. */
++   genX(cmd_buffer_set_large_grf)(cmd_buffer, false);
++
+    /* Flush any in-progress CCS/MCS operations in preparation for chaining. */
+    genX(cmd_buffer_update_color_aux_op)(cmd_buffer, ANV_COLOR_AUX_OP_CLASS_NONE);
+ 
+@@ -5973,12 +5974,14 @@
+    if (cmd_buffer->state.compute.large_grf == enable)
+       return;
+ 
+-   genx_batch_emit_pipe_control(&cmd_buffer->batch,
+-                                cmd_buffer->device->info,
+-                                cmd_buffer->state.current_pipeline,
+-                                ANV_PIPE_CS_STALL_BIT |
+-                                ANV_PIPE_HDC_PIPELINE_FLUSH_BIT |
+-                                ANV_PIPE_UNTYPED_DATAPORT_CACHE_FLUSH_BIT);
++   anv_add_pending_pipe_bits(cmd_buffer,
++                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                             ANV_PIPE_CS_STALL_BIT |
++                             ANV_PIPE_HDC_PIPELINE_FLUSH_BIT |
++                             ANV_PIPE_UNTYPED_DATAPORT_CACHE_FLUSH_BIT,
++                             "LargeGRFMode switch");
++   genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+ 
+    anv_batch_emit(&cmd_buffer->batch, GENX(STATE_COMPUTE_MODE), cm) {
+       cm.LargeGRFMode = enable;
+@@ -6001,9 +6004,6 @@
+        (GFX_VERx10 != 125 || cmd_buffer->state.current_pipeline_systolic == uses_systolic))
+       return;
+ 
+-   if (pipeline != GPGPU)
+-      genX(cmd_buffer_set_large_grf)(cmd_buffer, false);
+-
+    reset_dgc_state(cmd_buffer);
+ 
+ #if GFX_VER < 20
+@@ -6123,6 +6123,19 @@
+ 			     "flush/invalidate PIPELINE_SELECT GPGPU");
+    genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+ 
++#if GFX_VERx10 == 125
++   /* Reuse the CS_STALL + HDC/untyped flush emitted above before switching
++    * away from GPGPU so we don't stall twice.
++    */
++   if (pipeline != GPGPU && cmd_buffer->state.compute.large_grf) {
++      anv_batch_emit(&cmd_buffer->batch, GENX(STATE_COMPUTE_MODE), cm) {
++         cm.LargeGRFMode = false;
++         cm.LargeGRFModeMask = true;
++      }
++      cmd_buffer->state.compute.large_grf = false;
++   }
++#endif
++
+ #if GFX_VER == 9
+    if (pipeline == _3D) {
+       /* There is a mid-object preemption workaround which requires you to
+--- a/src/intel/vulkan/genX_cmd_compute.c
++++ b/src/intel/vulkan/genX_cmd_compute.c
+@@ -87,7 +87,8 @@
+ 
+ static void
+ cmd_buffer_flush_compute_state(struct anv_cmd_buffer *cmd_buffer,
+-                               struct anv_indirect_execution_set *indirect_set)
++                               struct anv_indirect_execution_set *indirect_set,
++                               bool set_large_grf)
+ {
+    struct anv_device *device = cmd_buffer->device;
+    const UNUSED struct intel_device_info *devinfo = cmd_buffer->device->info;
+@@ -110,6 +111,12 @@
+    const bool uses_systolic = get_cs_prog_data(comp_state)->uses_systolic;
+    genX(flush_pipeline_select_gpgpu)(cmd_buffer, uses_systolic);
+ 
++   /* Coalesce LargeGRFMode transition flush with any pending barriers. */
++   if (set_large_grf && indirect_set == NULL && comp_state->shader != NULL) {
++      genX(cmd_buffer_set_large_grf)(cmd_buffer,
++                                     get_cs_prog_data(comp_state)->large_grf);
++   }
++
+    /* Apply any pending pipeline flushes we may have.  We want to apply them
+     * now because, if any of those flushes are for things like push constants,
+     * the GPU will read the state at weird times.
+@@ -272,7 +279,7 @@
+ genX(cmd_buffer_flush_compute_state)(struct anv_cmd_buffer *cmd_buffer,
+                                      struct anv_indirect_execution_set *indirect_set)
+ {
+-   cmd_buffer_flush_compute_state(cmd_buffer, indirect_set);
++   cmd_buffer_flush_compute_state(cmd_buffer, indirect_set, false);
+ }
+ 
+ static void
+@@ -876,7 +883,7 @@
+ 
+    cmd_buffer_pre_dispatch_wa(cmd_buffer, false);
+ 
+-   cmd_buffer_flush_compute_state(cmd_buffer, NULL);
++   cmd_buffer_flush_compute_state(cmd_buffer, NULL, true);
+ 
+    if (cmd_buffer->state.conditional_render_enabled)
+       genX(cmd_emit_conditional_render_predicate)(cmd_buffer);
+@@ -948,7 +955,7 @@
+ 
+    assert((bind_map->binding_mask &
+            ANV_PIPELINE_BIND_MASK_NUM_WORKGROUP) == 0);
+-   cmd_buffer_flush_compute_state(cmd_buffer, NULL);
++   cmd_buffer_flush_compute_state(cmd_buffer, NULL, true);
+    if (cmd_buffer->state.conditional_render_enabled)
+       genX(cmd_emit_conditional_render_predicate)(cmd_buffer);
+ 
+@@ -995,7 +1002,7 @@
+ 
+    cmd_buffer_pre_dispatch_wa(cmd_buffer, false);
+ 
+-   cmd_buffer_flush_compute_state(cmd_buffer, NULL);
++   cmd_buffer_flush_compute_state(cmd_buffer, NULL, true);
+ 
+    if (cmd_buffer->state.conditional_render_enabled)
+       genX(cmd_emit_conditional_render_predicate)(cmd_buffer);
