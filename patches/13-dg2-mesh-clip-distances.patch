@@ -1,0 +1,40 @@
+Generated-by: LLM
+
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+index 8ec0eba..19ff1b3 100644
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -989,6 +989,7 @@ VkResult anv_CreateDevice(
+    device->mesh_stall = debug_get_num_option("ANV_MESH_STALL", 1);
+    device->sparse_flush = debug_get_bool_option("ANV_SPARSE_FLUSH", true);
+    device->grf_sticky = debug_get_bool_option("ANV_GRF_STICKY", false);
++   device->mesh_noclip = debug_get_bool_option("ANV_MESH_NOCLIP", false);
+ 
+    if (anv_physical_device_has_vram(physical_device)) {
+       const uint64_t percent =
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index f0dd5c1..c9bfaa1 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -2664,6 +2664,7 @@ struct anv_device {
+     int                                         mesh_stall;
+     bool                                        sparse_flush;
+     bool                                        grf_sticky;
++    bool                                        mesh_noclip;
+ 
+     simple_mtx_t                                xess_mutex;
+     struct anv_xess *                           xess;
+diff --git a/src/intel/vulkan/genX_shader.c b/src/intel/vulkan/genX_shader.c
+index f3f8dc9..bece44e 100644
+--- a/src/intel/vulkan/genX_shader.c
++++ b/src/intel/vulkan/genX_shader.c
+@@ -1027,7 +1027,8 @@ emit_mesh_shader(struct anv_batch *batch,
+ 
+    anv_shader_emit(batch, shader, ms.clip, GENX(3DSTATE_CLIP_MESH), clip_mesh) {
+       clip_mesh.PrimitiveHeaderEnable = mesh_prog_data->map.has_per_primitive_header;
+-      clip_mesh.UserClipDistanceClipTestEnableBitmask = mesh_prog_data->clip_distance_mask;
++      clip_mesh.UserClipDistanceClipTestEnableBitmask =
++         device->mesh_noclip ? 0 : mesh_prog_data->clip_distance_mask;
+       clip_mesh.UserClipDistanceCullTestEnableBitmask = mesh_prog_data->cull_distance_mask;
+    }
+ 

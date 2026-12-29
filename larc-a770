@@ -127,6 +127,12 @@ setup() {
       say "LARP_QUAD_VARIANT_STRICT=0"; say "LARP_DEFER_CACHED_COMPUTE=1"; } >> "$HERE/settings.env"
     say "options: LARP_QUAD_VARIANT_STRICT=0 and LARP_DEFER_CACHED_COMPUTE=1 added at the end of settings.env"
   fi
+  if ! grep -qE '^#? ?ANV_MESH_(STALL|NOCLIP)=' "$HERE/settings.env"; then
+    { say "# Driver switches for larc (setup 1.0.0). The first three make the card wait less, the last one removes black patches on"
+      say "# ground and road. To turn one off, put # in front of it: setup will not add it again."
+      say "ANV_MESH_STALL=4"; say "ANV_SPARSE_FLUSH=0"; say "ANV_GRF_STICKY=1"; say "ANV_MESH_NOCLIP=1"; } >> "$HERE/settings.env"
+    say "options: four driver switches (more fps, no black patches on ground and road) added at the end of settings.env"
+  fi
   if grep -q '^NATIV64_CONSOLE_MODE=series-x' "$HERE/settings.env"; then
     say "         settings.env asks for Series X (larc 1.7.9 picks it on cards with 10 GB or more). Series S is what was"
     say "         tested on the A770; for it, change that line to NATIV64_CONSOLE_MODE=series-s"

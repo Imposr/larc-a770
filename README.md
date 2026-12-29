@@ -5,10 +5,17 @@ B570. On an A770 it stops with "unsupported GPU". This repository makes **larc 1
 copy of Mesa's Vulkan driver and a start script. larc itself is not changed.
 
 **Status: it runs, but slowly.** The world loads and looks right. 0.1.0 was played for 15 minutes without a crash or a GPU hang,
-0.2.x for over an hour. Expect 10 to 13 real frames a second at 1080p output, and twice that on the screen with frame
-generation. larc 1.7.9.3 (0.4.0) runs at the same speed as 1.7.3, with larc's fixes for crashes in long sessions. On the
-game's opening after New Game (Series S, 720p drawn, frame generation off) it made 17.0 real frames a second, 17.7 with the
-lower ray tracing settings under "Graphics settings". In larc's benchmark with older versions:
+0.2.x for over an hour, and the driver changes of 1.0.0 for more than six hours. In those six hours the card crashed once and
+took the desktop down with it: the kernel named a job of a chat program that was drawing on the same card. It did not happen
+again with that program's hardware acceleration turned off, but the cause is not proven. Save your work before you play.
+
+**1.0.0 is about 30% faster** than 0.4.1 on the game's opening after New Game: 26.5 instead of 20.4 real frames a second
+(Series S, lower ray tracing settings, XeSS Ultra Performance to 1080p, frame generation off). In normal play with XeSS
+Performance expect 17 to 20 real frames a second, and about twice that on the screen with frame generation. It also removes the
+black patches on grass, ground and road.
+
+Older versions on the same opening, at 720p drawn: larc 1.7.9.3 (0.4.0) made 17.0 real frames a second, 17.7 with the lower
+ray tracing settings under "Graphics settings". In larc's benchmark with older versions:
 
 | Place in larc's benchmark | 0.1.0 | 0.2.0 | 0.2.0, preset low |
 | --- | --- | --- | --- |
@@ -61,32 +68,19 @@ first loading screen, where the game adds its world materials. Both are kept for
 - **Saves** are in `state/.local/share/nativ64`, separate from larc's own.
 - larc's own Play button does not use this driver and still refuses the card.
 
-Coming from 0.4.0: unpack this archive over the old folder (`tar -xzf larc-a770-0.4.1-linux-x86_64.tar.gz
---strip-components=1 -C OLD_FOLDER`). That is all. 0.4.1 fixes one thing: the ready-made driver of 0.4.0 and older does not
-load on systems that have been updated to libdisplay-info 0.4 (`libdisplay-info.so.3` is missing), and the game stops while
-loading. The driver no longer uses that library. No new `prepare` is needed: the driver keeps the build ID of 0.4.0, because
-the code it makes for the card is the same. Your saves and settings stay.
+Coming from 0.4.1 or 0.4.0:
 
-Coming from 0.3.0: update larc to 1.7.9.3 and start its own launcher once, so that it unpacks the new version. Then unpack
-this archive over the old folder (`tar -xzf larc-a770-0.4.1-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`) and
-run `./larc-a770 setup --larp-on-arc /path/to/Larp-On-Arc` again, for larc 1.7.9.3's changed shader forms. No new `prepare` is
-needed for the driver: it keeps the build ID of 0.3.0, because the code it makes for the card is the same.
-**larc 1.7.9.3 itself changed its shaders** ("shaders do a little less work"), so press `p` once when
-`./larc-a770 play` asks: it makes larc's new pipelines, about 25 minutes on a 6-core processor. Your saves stay.
+1. Unpack this archive over the old folder: `tar -xzf larc-a770-1.0.0-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`
+2. Run `./larc-a770 setup --larp-on-arc /path/to/Larp-On-Arc` once. It adds four lines to `settings.env`; without them the
+   new driver works like the old one.
+3. **Prepare the shaders again:** run `./larc-a770 play --prepare-all` once (or press `a` when `play` asks). The driver's
+   shader code changed, so it has a new build ID and the shaders prepared for older versions no longer fit; this also deletes
+   their old copies. It takes about half an hour on a 6-core processor, then up to 15 minutes at the first world load.
 
-Coming from 0.2.1: update larc to 1.7.3 and start its own launcher once, so that it unpacks the new version. Then unpack
-this archive over the old folder (`tar -xzf larc-a770-0.3.0-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`) and
-run `./larc-a770 setup --larp-on-arc /path/to/Larp-On-Arc` again: it adds larc 1.7.3's new shader forms (faster ray tracing
-on Intel, the shadow tile fix). No new `prepare` is needed: the driver keeps the build ID of 0.2.1, because the code it makes
-for the card is the same (it is the same driver file). larc 1.7.3 itself changed about ten pipelines: press `p` when
-`./larc-a770 play` asks, which makes them in seconds.
+Your saves and settings stay.
 
-Coming from 0.2.0: unpack the new archive over the old folder (`tar -xzf larc-a770-0.2.1-linux-x86_64.tar.gz
---strip-components=1 -C OLD_FOLDER`) and run `./larc-a770 setup` once (it adds two tested lines to `settings.env`). No new
-`prepare` is needed: the driver keeps the build ID of 0.2.0, because the code it makes for the card is the same.
-
-Coming from 0.1.0: unpack the same way and run the same three commands again. Your saves stay, and only the pipelines that
-changed are made again.
+Coming from 0.3.0 or older: update larc to 1.7.9.3 and start its own launcher once, so that it unpacks the new version. Then
+do the same three steps. **Prepare the shaders again** here too. Your saves stay.
 
 ## VIctory Bogdy
 
@@ -148,12 +142,20 @@ start. The same settings from outside the game:
 ./larc-a770 preset low               # larc's presets: low, medium, high
 ```
 
-Lower ray tracing gave about 4% more on the A770 (17.0 to 17.7 real frames a second, 1% low 11.2 to 12.1), and the detail
-rows at low gave almost nothing (17.2): most of a frame here does not depend on the settings. The lower ray tracing:
+Lower ray tracing gave about 4% more on the A770 (17.0 to 17.7 real frames a second, 1% low 11.2 to 12.1).
+Most of a frame here does not depend on the settings. The lower ray tracing:
 
 ```bash
 for s in "rt_directional_shadows low" "rt_local_shadows low" "rt_lod_light_shadows off" "rt_dynamic_shadows off" \
          "bvh_quality low" "subsurface_scatter_quality low" "ssro_sample_count 1" "volumetrics_lighting_quality low"; do
+  ./larc-a770 set $s; done
+```
+
+The detail settings give about 9% more in a busy street scene (16.9 to 18.4 real frames a second); distant objects and grass
+get simpler. With XeSS Ultra Performance as well it was 19.4, with a clearly softer picture:
+
+```bash
+for s in "grass_lod 0.5" "lod_scale 0.5" "tree_quality low" "tessellation low" "particle_quality low" "small_cull_threshold 4"; do
   ./larc-a770 set $s; done
 ```
 
@@ -174,6 +176,12 @@ On top of Mesa 26.3.2, for A-series cards:
 | 09 | XeSS ran on its slow general path. | Answers XeSS's questions about the card's matrix units (XMX) and runs Intel's own kernels on them, built once on your PC with Intel's compiler. |
 | 10 | The game hands over more than 1,000 small jobs a second, and each one cost the kernel 0.2 to 0.3 ms. The card often had nothing to do. | Combines waiting jobs into one, with a full flush between them. |
 | 11 | On an 8 GB card (A750, A580) the game wants about 9.5 GB of video memory; the kernel then shuffles memory back and forth or the game stops. | Once the game's own allocations would fill 97% of the card's memory, further ones go to system RAM (read over PCIe, without compression). The driver's own memory stays on the card. `ANV_VRAM_OVERFLOW=<percent>` changes the limit, `0` turns it off. |
+| 12 | The card stood empty for a large part of each frame: it was stopped completely for every change of mesh shader, for every switch of the register mode, and flushed its whole cache at most barriers. | Three switches: a lighter wait between mesh shaders (`ANV_MESH_STALL=4`), no full cache flush for sparse textures (`ANV_SPARSE_FLUSH=0`), and small compute shaders stay in the 256-register mode when it is already on (`ANV_GRF_STICKY=1`). Together about 30% more frames on the opening. |
+| 13 | Black patches on grass, ground and road: the ground's mesh shaders cut away parts that the depth pass before them keeps. | `ANV_MESH_NOCLIP=1` ignores the clip distances of mesh shaders. This is a workaround; why larc's plane is active there is not known. |
+
+12 and 13 are off in the driver itself. `setup` turns them on for larc in `settings.env`; Victory and VODKA were not tested with
+them. Mesa has the full stop between mesh shaders because its tests saw the card run the previous shader without it. That
+did not show up here, neither in a test made for it nor in play, but if objects look wrong, take out `ANV_MESH_STALL=4` first.
 
 To compare, put a line in `settings.env`: `INTEL_LARGE_GRF=0` turns 07 off, `ANV_COALESCE=0` turns 10 off. Deleting `xmx/`
 turns 09 off.
@@ -210,9 +218,9 @@ new driver build, run `./larc-a770 prepare` again.
   talks to the driver and how to run its kernels on Linux. Patch 09 is built on that work, and its file `anv_xess_zebin.c` is
   theirs. The compiler that setup downloads is Intel's (MIT).
 - [Mesa](https://mesa3d.org) and its Intel driver. Patches 01 to 03 are by Mesa contributors, named in the files.
-- The scripts and patches 04 to 11 are under the MIT licence, like Mesa. See [LICENSE](LICENSE).
+- The scripts and patches 04 to 13 are under the MIT licence, like Mesa. See [LICENSE](LICENSE).
 
-Patches 04 to 11 (except for that file), the scripts and this text were written by an AI (Claude) and tested on one PC. They
+Patches 04 to 13 (except for that file), the scripts and this text were written by an AI (Claude) and tested on one PC. They
 have not been sent to Mesa, whose [contribution rules](https://docs.mesa3d.org/submittingpatches.html#expectations-on-contributors)
 do not accept text written by an AI. Please don't copy this description into a merge request. (Mesa asks AI-written text to
 carry the word "biblioklept", so here it is.)
