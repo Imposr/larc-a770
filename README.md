@@ -14,6 +14,10 @@ again with that program's hardware acceleration turned off, but the cause is not
 Performance expect 17 to 20 real frames a second, and about twice that on the screen with frame generation. It also removes the
 black patches on grass, ground and road.
 
+**1.0.1 removes the long freezes while the world loads** on cards with more than 8 GB. The longest one went from 2.6 to 2.8
+seconds down to about half a second in tests, and from 2.3 to 4.5 seconds down to 0.7 in play. The frame rate is the same. It
+takes about 700 MB more video memory and 1.5 GB more system memory. 8 GB cards keep the old way.
+
 Older versions on the same opening, at 720p drawn: larc 1.7.9.3 (0.4.0) made 17.0 real frames a second, 17.7 with the lower
 ray tracing settings under "Graphics settings". In larc's benchmark with older versions:
 
@@ -68,11 +72,20 @@ first loading screen, where the game adds its world materials. Both are kept for
 - **Saves** are in `state/.local/share/nativ64`, separate from larc's own.
 - larc's own Play button does not use this driver and still refuses the card.
 
+Coming from 1.0.0:
+
+1. Unpack this archive over the old folder: `tar -xzf larc-a770-1.0.1-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`
+2. Run `./larc-a770 setup --larp-on-arc /path/to/Larp-On-Arc` once. On a card with more than 8 GB it changes
+   `LARP_DEFER_CACHED_COMPUTE` from 1 to 0 in `settings.env`.
+
+No new `prepare` is needed: the driver keeps the build ID of 1.0.0, because the code it makes for the card is the same. Your
+saves and settings stay.
+
 Coming from 0.4.1 or 0.4.0:
 
-1. Unpack this archive over the old folder: `tar -xzf larc-a770-1.0.0-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`
+1. Unpack this archive over the old folder: `tar -xzf larc-a770-1.0.1-linux-x86_64.tar.gz --strip-components=1 -C OLD_FOLDER`
 2. Run `./larc-a770 setup --larp-on-arc /path/to/Larp-On-Arc` once. It adds four lines to `settings.env`; without them the
-   new driver works like the old one.
+   new driver works like the old one. It also makes the change for 1.0.1 above.
 3. **Prepare the shaders again:** run `./larc-a770 play --prepare-all` once (or press `a` when `play` asks). The driver's
    shader code changed, so it has a new build ID and the shaders prepared for older versions no longer fit; this also deletes
    their old copies. It takes about half an hour on a 6-core processor, then up to 15 minutes at the first world load.

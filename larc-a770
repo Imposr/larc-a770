@@ -91,7 +91,7 @@ vram_mb() {
 }
 
 setup() {
-  local loa="" xmx=1 card ids lib missing env x f
+  local loa="" xmx=1 card ids lib missing env x f mb budget defer
   while [ $# -gt 0 ]; do case "$1" in --larp-on-arc) [ $# -gt 1 ] || die "--larp-on-arc needs a folder"; loa=$(readlink -f -- "$2"); shift 2 ;; --no-xmx) xmx=0; shift ;; *) die "unknown option $1" ;; esac; done
   ids=$(cat /sys/class/drm/renderD*/device/{vendor,device} 2>/dev/null | tr '\n' ' ')
   card=$(lspci -nn 2>/dev/null | grep -iE '\[8086:(56[0-9a-f]{2}|4f8[0-9a-f])\]' | head -1 | sed 's/^[^ ]* //')
@@ -105,6 +105,9 @@ setup() {
   x=$(sed -n 's/^version: //p' "$LARC/PAYLOAD-ID" 2>/dev/null | head -1); say "larc:    ${x:-unknown version} in $LARC"
   [ "$x" = 1.7.9.3 ] || say "         only larc 1.7.9.3 was tested (start larc's own launcher once to update it)"
   f=$(game_dir) || exit 1; say "game:    $f"
+  # Making compute pipelines only when first used saves 700 MB of video memory, but freezes the picture for seconds while a
+  # world loads: only for cards that need the memory (or when the size is unknown).
+  mb=$(vram_mb); defer=1; [ "$mb" -lt 10240 ] || defer=0
   if [ ! -f "$HERE/settings.env" ]; then
     env=$(ls -t "$ME"/.local/state/nativ64-launcher/victory-world-*/run.env 2>/dev/null | head -1)
     { say "# Settings for the engine, one NAME=value per line. Delete this file and run setup again for a fresh start."
@@ -114,7 +117,7 @@ setup() {
         grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$env" | grep -vE '^(LD_PRELOAD|HOME|NATIV64_RUN|NATIV64_D3D12|NATIV64_TIMEOUT|MESA_SHADER_CACHE_[A-Z_]*|VK_DRIVER_FILES|VK_ICD_FILENAMES|LARP_SHADER_REPLACE|XDG_[A-Z_]*)='
       else
         say "# Defaults, because larc has not tried to start the game yet."
-        x=$(sed -nE 's/.*\[Arc (A[0-9]+M?).*/\1/p' <<< "$card"); mb=$(vram_mb)
+        x=$(sed -nE 's/.*\[Arc (A[0-9]+M?).*/\1/p' <<< "$card")
         # larc's own rule: 3977 MB on a 10 GB card, in proportion to the card's memory, from 2048 to 8192
         budget=$(( mb > 0 ? mb * 3977 / 10240 : 3977 )); budget=$(( budget < 2048 ? 2048 : budget > 8192 ? 8192 : budget ))
         sed "/^#/d; s/^NATIV64_GPU=.*/NATIV64_GPU=${x:-DG2}/; s/^NATIV64_LARP_STREAM_BUDGET_MB=.*/NATIV64_LARP_STREAM_BUDGET_MB=$budget/" "$HERE/settings.default.env"; x=$(ls -d "$LARC"/../xess/sdk-* 2>/dev/null | tail -1); [ -z "$x" ] || say "LARC_XESS_DIR=$(readlink -f "$x")"
@@ -123,9 +126,19 @@ setup() {
   else say "options: settings.env kept"; fi
   if ! grep -qE '^(# Tested on the A770 \(setup 0\.2\.1\)|LARP_DEFER_CACHED_COMPUTE=)' "$HERE/settings.env"; then
     { say "# Tested on the A770 (setup 0.2.1): draws whose quad mask variant is not ready are drawn, not skipped (skipping made objects"
-      say "# vanish and was 4% slower), and compute pipelines are made when first used (700 MB less video memory at the same speed)."
-      say "LARP_QUAD_VARIANT_STRICT=0"; say "LARP_DEFER_CACHED_COMPUTE=1"; } >> "$HERE/settings.env"
-    say "options: LARP_QUAD_VARIANT_STRICT=0 and LARP_DEFER_CACHED_COMPUTE=1 added at the end of settings.env"
+      say "# vanish and was 4% slower)."; say "LARP_QUAD_VARIANT_STRICT=0"
+      say "# 0 (setup 1.0.1): compute pipelines are made before the world loads, without long freezes while it loads."
+      say "# 1: they are made when first used, which takes 700 MB less video memory. For cards with 8 GB."
+      say "LARP_DEFER_CACHED_COMPUTE=$defer"; } >> "$HERE/settings.env"
+    say "options: LARP_QUAD_VARIANT_STRICT=0 and LARP_DEFER_CACHED_COMPUTE=$defer added at the end of settings.env"
+  elif grep -q '^LARP_DEFER_CACHED_COMPUTE=1$' "$HERE/settings.env" && ! grep -q 'setup 1\.0\.1' "$HERE/settings.env"; then
+    if [ "$defer" = 0 ]; then
+      sed -i 's/^LARP_DEFER_CACHED_COMPUTE=1$/# 0 (setup 1.0.1): no long freezes while the world loads, for 700 MB more video memory. 1 is the older way; setup will not\n# change it again.\nLARP_DEFER_CACHED_COMPUTE=0/' "$HERE/settings.env"
+      say "options: LARP_DEFER_CACHED_COMPUTE changed from 1 to 0 in settings.env (no long freezes while the world loads)"
+    elif [ "$mb" = 0 ]; then
+      say "options: the card's memory size is unknown (is vulkaninfo installed?). With more than 8 GB, change the line"
+      say "         LARP_DEFER_CACHED_COMPUTE=1 in settings.env to 0: no long freezes while the world loads"
+    fi
   fi
   if ! grep -qE '^#? ?ANV_MESH_(STALL|NOCLIP)=' "$HERE/settings.env"; then
     { say "# Driver switches for larc (setup 1.0.0). The first three make the card wait less, the last one removes black patches on"
